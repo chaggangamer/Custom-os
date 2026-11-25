@@ -1,0 +1,80 @@
+# Building
+
+This project is developed on Linux. On Windows, use WSL2 with Ubuntu 24.04 and build inside the WSL filesystem, not from a Windows-mounted path. Docker is a fallback, described at the end.
+
+## 1. Install system packages (Ubuntu 24.04)
+
+```
+sudo apt update
+sudo apt install -y build-essential grub-efi-amd64 grub-pc-bin grub2-common \
+    libpixman-1-dev mtools qemu-system-x86 ovmf xorriso
+```
+
+## 2. Install Rust and the OSDK tooling
+
+```
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+cargo install cargo-binutils cargo-osdk
+```
+
+## 3. Toolchains
+
+The kernel builds on a pinned nightly release because the OSTD framework depends on nightly compiler features. The pin lives in `kernel/rust-toolchain.toml`. Install that toolchain with the components OSTD needs:
+
+```
+rustup toolchain install nightly-2026-07-21 \
+    --profile minimal \
+    --component rust-src,rustc-dev,llvm-tools-preview,rustfmt,clippy
+```
+
+OSDK starts its builds from the workspace root with a clean environment, so the rustup default toolchain must be the nightly the kernel pins:
+
+```
+rustup default nightly-2026-07-21
+```
+
+Work that does not need the kernel toolchain can still use stable explicitly, for example `cargo +stable build`.
+
+## 4. One-time local firmware setup
+
+The kernel boots through UEFI. QEMU needs the OVMF firmware code (read-only, from the system package) and a writable NVRAM copy per checkout:
+
+```
+mkdir -p kernel/.osdk
+cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
+```
+
+`kernel/.osdk/` is gitignored: each contributor creates their own copy.
+
+## 5. Build and run
+
+```
+cd kernel
+cargo osdk run
+```
+
+QEMU starts with a serial console. Expected output:
+
+```
+Hello world from guest kernel!
+```
+
+The kernel exits QEMU cleanly by itself after printing.
+
+KVM is not required. If `/dev/kvm` is available on your machine, this runs faster:
+
+```
+cargo osdk run --qemu-args="-enable-kvm"
+```
+
+## 6. Docker fallback
+
+If WSL2 is not an option, the upstream Asterinas development image carries a matching toolchain and OVMF:
+
+```
+docker run -it -v "$PWD":/work -w /work asterinas/dev:0.19.0-20261012 \
+    bash -c "cd kernel && cargo osdk run"
+```
+
+The image's nightly pin matches the 0.19.0 OSTD release this project builds against.

@@ -1,0 +1,11 @@
+# Build output
+/target/
+
+# Disk images and release artifacts
+*.iso
+*.img
+*.qcow2
+*.raw
+
+# Working notes stay local; the public repo carries only human docs
+/docs/ai/

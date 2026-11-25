@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y grub-efi-amd64 grub-pc-bin grub2-common \
+            libpixman-1-dev mtools qemu-system-x86 ovmf xorriso
+
+      - name: Install Rust and OSDK
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --default-toolchain nightly-2026-07-21 --profile minimal
+          . "$HOME/.cargo/env"
+          rustup component add rust-src rustc-dev llvm-tools-preview rustfmt clippy
+          cargo install cargo-osdk@0.19.0 cargo-binutils --locked
+
+      - name: Set up OVMF NVRAM copy
+        run: |
+          mkdir -p kernel/.osdk
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
+
+      - name: Build kernel
+        working-directory: kernel
+        run: cargo osdk build
+
+      - name: Format check
+        run: cargo +nightly-2026-07-21 fmt --all -- --check
+
+      - name: Clippy
+        working-directory: kernel
+        run: cargo osdk clippy
+
+      - name: Audit dependencies
+        working-directory: kernel
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+      - name: Deny check
+        working-directory: kernel
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check

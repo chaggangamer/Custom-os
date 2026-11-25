@@ -1,0 +1,19 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies.ostd]
+version = "0.19.0"
+
+[workspace]
+exclude = ["target/osdk/base", "target/osdk/test-base"]
+
+# unwinding 0.2.11 does not compile on the pinned nightly; 0.2.10 is the
+# version the upstream OSTD 0.19.0 release locks. Kept as an exact,
+# target-scoped pin because OSDK re-resolves dependencies in its own
+# build workspace.
+[target.x86_64-unknown-none.dependencies.unwinding]
+version = "=0.2.10"
+default-features = false
