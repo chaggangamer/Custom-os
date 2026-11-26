@@ -35,6 +35,10 @@ jobs:
         working-directory: kernel
         run: cargo osdk build
 
+      - name: Kernel unit tests
+        working-directory: kernel
+        run: cargo osdk test
+
       - name: Format check
         run: cargo +nightly-2026-07-21 fmt --all -- --check
 

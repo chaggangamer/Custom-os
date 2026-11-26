@@ -15,14 +15,12 @@ use ostd::timer;
 // The buddy frame allocator OSDK ships for client kernels; OSTD calls it
 // for every frame allocation.
 #[ostd::global_frame_allocator]
-static FRAME_ALLOCATOR: osdk_frame_allocator::FrameAllocator =
-    osdk_frame_allocator::FrameAllocator;
+static FRAME_ALLOCATOR: osdk_frame_allocator::FrameAllocator = osdk_frame_allocator::FrameAllocator;
 
 // The slab heap built on OSTD's Slab and HeapSlot; OSTD calls it for every
 // heap allocation.
 #[ostd::global_heap_allocator]
-static HEAP_ALLOCATOR: osdk_heap_allocator::HeapAllocator =
-    osdk_heap_allocator::HeapAllocator;
+static HEAP_ALLOCATOR: osdk_heap_allocator::HeapAllocator = osdk_heap_allocator::HeapAllocator;
 
 // Map allocation sizes to the slab slot sizes the heap serves.
 #[ostd::global_heap_allocator_slot_map]
@@ -68,9 +66,7 @@ fn demo_main() {
     ];
     println!("spawned {} worker tasks", spawned.len());
 
-    while WORKERS_DONE.load(Ordering::Relaxed) < 3
-        || TIMER_TICKS.load(Ordering::Relaxed) < 10
-    {
+    while WORKERS_DONE.load(Ordering::Relaxed) < 3 || TIMER_TICKS.load(Ordering::Relaxed) < 10 {
         Task::yield_now();
     }
     println!(
@@ -90,8 +86,38 @@ fn kernel_main() {
         numbers.push(i * 3);
     }
     let sum: u32 = numbers.iter().sum();
-    println!("heap: allocated {} values, sum {} (expected {})", numbers.len(), sum, 6048);
+    println!(
+        "heap: allocated {} values, sum {} (expected {})",
+        numbers.len(),
+        sum,
+        6048
+    );
     assert_eq!(sum, 6048);
 
     TaskOptions::new(demo_main).spawn().unwrap();
+}
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+
+    #[ktest]
+    fn heap_allocates_and_frees() {
+        let mut values: Vec<u32> = Vec::new();
+        for i in 0..1000 {
+            values.push(i);
+        }
+        assert_eq!(values[999], 999);
+        drop(values);
+    }
+
+    #[ktest]
+    fn arc_refcounts_work() {
+        let shared = Arc::new([0u8; 128]);
+        let cloned = shared.clone();
+        assert_eq!(Arc::strong_count(&shared), 2);
+        drop(cloned);
+        assert_eq!(Arc::strong_count(&shared), 1);
+    }
 }
