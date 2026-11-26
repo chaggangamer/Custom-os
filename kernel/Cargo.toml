@@ -7,8 +7,15 @@ license = "MIT"
 [dependencies.ostd]
 version = "0.19.0"
 
-[workspace]
-exclude = ["target/osdk/base", "target/osdk/test-base"]
+# The buddy frame allocator OSDK ships for client kernels; OSTD calls it for
+# every frame allocation through the global_frame_allocator attribute.
+[target.x86_64-unknown-none.dependencies.osdk-frame-allocator]
+version = "0.19.0"
+
+# The slab heap built on OSTD's Slab and HeapSlot; wired through the
+# global_heap_allocator attribute.
+[target.x86_64-unknown-none.dependencies.osdk-heap-allocator]
+version = "0.19.0"
 
 # unwinding 0.2.11 does not compile on the pinned nightly; 0.2.10 is the
 # version the upstream OSTD 0.19.0 release locks. Kept as an exact,
@@ -17,3 +24,6 @@ exclude = ["target/osdk/base", "target/osdk/test-base"]
 [target.x86_64-unknown-none.dependencies.unwinding]
 version = "=0.2.10"
 default-features = false
+
+[workspace]
+exclude = ["target/osdk/base", "target/osdk/test-base"]
