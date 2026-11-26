@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use ostd::mm::heap::SlotInfo;
 use ostd::prelude::*;
 use ostd::task::{Task, TaskOptions};
+use ostd::timer;
 
 // The buddy frame allocator OSDK ships for client kernels; OSTD calls it
 // for every frame allocation.
@@ -30,6 +31,7 @@ const fn slot_map(layout: Layout) -> Option<SlotInfo> {
 }
 
 static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
+static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
 
 fn worker(name: &'static str, rounds: usize) {
     for i in 0..rounds {
@@ -52,6 +54,13 @@ fn worker(name: &'static str, rounds: usize) {
 // needs to interleave with other tasks runs here instead, and this task
 // ends the kernel when the demo is done.
 fn demo_main() {
+    // Counts periodic timer interrupts so the demo can show that the
+    // kernel clock ticks while tasks run. The callback runs with
+    // interrupts off, so it only touches an atomic counter.
+    timer::register_callback_on_cpu(|| {
+        TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    });
+
     let spawned = [
         TaskOptions::new(|| worker("alpha", 3)).spawn().unwrap(),
         TaskOptions::new(|| worker("beta", 3)).spawn().unwrap(),
@@ -59,11 +68,14 @@ fn demo_main() {
     ];
     println!("spawned {} worker tasks", spawned.len());
 
-    while WORKERS_DONE.load(Ordering::Relaxed) < 3 {
+    while WORKERS_DONE.load(Ordering::Relaxed) < 3
+        || TIMER_TICKS.load(Ordering::Relaxed) < 10
+    {
         Task::yield_now();
     }
     println!(
-        "all 3 workers finished; free physical memory: {} bytes",
+        "all 3 workers finished, timer fired {} times; free physical memory: {} bytes",
+        TIMER_TICKS.load(Ordering::Relaxed),
         osdk_frame_allocator::load_total_free_size()
     );
     ostd::power::poweroff(ostd::power::ExitCode::Success);
