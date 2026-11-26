@@ -4,10 +4,12 @@
 extern crate alloc;
 
 use core::alloc::Layout;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
 use ostd::mm::heap::SlotInfo;
 use ostd::prelude::*;
+use ostd::task::{Task, TaskOptions};
 
 // The buddy frame allocator OSDK ships for client kernels; OSTD calls it
 // for every frame allocation.
@@ -27,6 +29,46 @@ const fn slot_map(layout: Layout) -> Option<SlotInfo> {
     osdk_heap_allocator::type_from_layout(layout)
 }
 
+static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
+
+fn worker(name: &'static str, rounds: usize) {
+    for i in 0..rounds {
+        let mut scratch: Vec<u32> = Vec::new();
+        scratch.push(i as u32);
+        println!(
+            "task {}: round {}, heap in use {} bytes",
+            name,
+            i,
+            osdk_heap_allocator::load_total_slab_size()
+        );
+        drop(scratch);
+        Task::yield_now();
+    }
+    WORKERS_DONE.fetch_add(1, Ordering::Relaxed);
+}
+
+// The kernel entry runs in OSTD's bootstrap context, which is not a
+// schedulable task; waiting there would never resume. Everything that
+// needs to interleave with other tasks runs here instead, and this task
+// ends the kernel when the demo is done.
+fn demo_main() {
+    let spawned = [
+        TaskOptions::new(|| worker("alpha", 3)).spawn().unwrap(),
+        TaskOptions::new(|| worker("beta", 3)).spawn().unwrap(),
+        TaskOptions::new(|| worker("gamma", 3)).spawn().unwrap(),
+    ];
+    println!("spawned {} worker tasks", spawned.len());
+
+    while WORKERS_DONE.load(Ordering::Relaxed) < 3 {
+        Task::yield_now();
+    }
+    println!(
+        "all 3 workers finished; free physical memory: {} bytes",
+        osdk_frame_allocator::load_total_free_size()
+    );
+    ostd::power::poweroff(ostd::power::ExitCode::Success);
+}
+
 #[ostd::main]
 fn kernel_main() {
     println!("Hello world from guest kernel!");
@@ -39,6 +81,5 @@ fn kernel_main() {
     println!("heap: allocated {} values, sum {} (expected {})", numbers.len(), sum, 6048);
     assert_eq!(sum, 6048);
 
-    println!("heap slab bytes in use: {}", osdk_heap_allocator::load_total_slab_size());
-    println!("free physical memory: {} bytes", osdk_frame_allocator::load_total_free_size());
+    TaskOptions::new(demo_main).spawn().unwrap();
 }
