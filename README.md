@@ -27,12 +27,7 @@ Hello world from guest kernel!
 
 ```
 kernel/    core kernel
-drivers/   one crate per driver family
-userland/  shell and base tools
-boot/      bootloader glue and QEMU scripts
 docs/      documentation
-tests/     integration and boot tests
-xtask/     build helpers
 ```
 
 ## Contributing
