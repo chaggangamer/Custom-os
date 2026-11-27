@@ -10,7 +10,7 @@ use alloc::{vec, vec::Vec};
 use ostd::mm::heap::SlotInfo;
 use ostd::prelude::*;
 use ostd::task::{Task, TaskOptions};
-use ostd::timer;
+use ostd::timer::{self, Jiffies};
 
 #[ostd::global_frame_allocator]
 static FRAME_ALLOCATOR: osdk_frame_allocator::FrameAllocator = osdk_frame_allocator::FrameAllocator;
@@ -26,9 +26,10 @@ const fn slot_map(layout: Layout) -> Option<SlotInfo> {
 static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
 
-// If the timer or the workers cannot finish within this many yields,
-// something is broken; report it instead of hanging forever.
-const MAX_WAIT_ROUNDS: usize = 1000;
+// Ten seconds is generous on a healthy QEMU guest.
+const MAX_WAIT_JIFFIES: u64 = 10_000;
+// Keep a second bound if the timer stops advancing entirely.
+const MAX_WAIT_YIELDS: usize = 100_000;
 
 fn worker(name: &'static str, rounds: usize) {
     for i in 0..rounds {
@@ -64,14 +65,17 @@ fn demo_main() {
     }
     println!("spawned 3 worker tasks");
 
-    let mut rounds = 0;
+    let mut deadline = Jiffies::elapsed();
+    deadline.add(MAX_WAIT_JIFFIES);
+    let mut yields = 0;
     while WORKERS_DONE.load(Ordering::Relaxed) < 3 || TIMER_TICKS.load(Ordering::Relaxed) < 10 {
-        rounds += 1;
-        if rounds > MAX_WAIT_ROUNDS {
+        yields += 1;
+        if Jiffies::elapsed().as_u64() >= deadline.as_u64() || yields > MAX_WAIT_YIELDS {
             panic!(
-                "demo did not finish: workers done {}, timer ticks {}",
+                "demo did not finish: workers done {}, timer ticks {}, yields {}",
                 WORKERS_DONE.load(Ordering::Relaxed),
-                TIMER_TICKS.load(Ordering::Relaxed)
+                TIMER_TICKS.load(Ordering::Relaxed),
+                yields
             );
         }
         Task::yield_now();
