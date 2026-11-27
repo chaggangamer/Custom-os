@@ -16,6 +16,8 @@ args = """\
     -chardev stdio,id=mux,mux=on,signal=off \
     -display none \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -drive if=none,id=virtio-test-disk,format=raw,file=.osdk/virtio-test.raw \
+    -device virtio-blk-pci,drive=virtio-test-disk,disable-legacy=on \
     -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -drive if=pflash,format=raw,unit=1,file=.osdk/OVMF_VARS.fd \
 """

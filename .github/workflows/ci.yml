@@ -31,6 +31,9 @@ jobs:
           mkdir -p kernel/.osdk
           cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 
+      - name: Create disposable test disk
+        run: ./scripts/create-test-disk.sh
+
       - name: Build kernel
         working-directory: kernel
         run: cargo osdk build

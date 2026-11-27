@@ -7,6 +7,8 @@ use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::{vec, vec::Vec};
+use ostd::arch::device::io_port::ReadWriteAccess;
+use ostd::io::IoPort;
 use ostd::mm::heap::SlotInfo;
 use ostd::prelude::*;
 use ostd::task::{Task, TaskOptions};
@@ -25,6 +27,53 @@ const fn slot_map(layout: Layout) -> Option<SlotInfo> {
 
 static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+// PCI configuration space is reached through two well-known x86 ports.
+const PCI_CONFIG_ADDRESS: u16 = 0xcf8;
+const PCI_CONFIG_DATA: u16 = 0xcfc;
+const VIRTIO_VENDOR_ID: u16 = 0x1af4;
+const VIRTIO_BLOCK_DEVICE_ID: u16 = 0x1042;
+
+// Errors from the bounded PCI scan. Callers report these instead of unwrapping.
+#[derive(Debug)]
+enum PciError {
+    PortUnavailable,
+    NoVirtioBlockDevice,
+}
+
+fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    0x8000_0000
+        | (u32::from(bus) << 16)
+        | (u32::from(device) << 11)
+        | (u32::from(function) << 8)
+        | u32::from(offset & 0xfc)
+}
+
+// Scans the fixed PCI topology for a modern virtio block device. The loop is
+// bounded by the 256x32x8 address space and returns errors instead of hanging.
+fn find_virtio_block() -> Result<(u8, u8, u8, u16), PciError> {
+    let config_address = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_ADDRESS)
+        .map_err(|_| PciError::PortUnavailable)?;
+    let config_data = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_DATA)
+        .map_err(|_| PciError::PortUnavailable)?;
+
+    for bus in 0..=u8::MAX {
+        for device in 0..32u8 {
+            for function in 0..8u8 {
+                config_address.write(pci_config_address(bus, device, function, 0));
+                let id = config_data.read();
+                if id as u16 != VIRTIO_VENDOR_ID {
+                    continue;
+                }
+                let device_id = (id >> 16) as u16;
+                if device_id == VIRTIO_BLOCK_DEVICE_ID {
+                    return Ok((bus, device, function, device_id));
+                }
+            }
+        }
+    }
+    Err(PciError::NoVirtioBlockDevice)
+}
 
 // Ten seconds is generous on a healthy QEMU guest.
 const MAX_WAIT_JIFFIES: u64 = 10_000;
@@ -62,6 +111,13 @@ fn demo_main() {
         if let Err(e) = TaskOptions::new(move || worker(name, 3)).spawn() {
             panic!("failed to spawn worker {}: {:?}", name, e);
         }
+    }
+    match find_virtio_block() {
+        Ok((bus, device, function, device_id)) => println!(
+            "virtio-blk PCI device at {:02x}:{:02x}.{} device id {:04x}",
+            bus, device, function, device_id
+        ),
+        Err(error) => panic!("PCI discovery failed: {:?}", error),
     }
     println!("spawned 3 worker tasks");
 
@@ -120,6 +176,14 @@ mod tests {
         }
         assert_eq!(values[999], 999);
         drop(values);
+    }
+
+    #[ktest]
+    fn pci_finds_virtio_block_device() {
+        match find_virtio_block() {
+            Ok((_, _, _, device_id)) => assert_eq!(device_id, 0x1042),
+            Err(error) => panic!("virtio block PCI device not found: {:?}", error),
+        }
     }
 
     #[ktest]
