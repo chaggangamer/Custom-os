@@ -11,3 +11,15 @@ allow = [
     "ISC",
     "Unicode-3.0",
 ]
+
+[bans]
+multiple-versions = "warn"
+
+[advisories]
+# unmaintained paste (RUSTSEC-2024-0436) arrives transitively via ostd;
+# no fix exists upstream. Revisit when ostd updates its deps.
+ignore = ["RUSTSEC-2024-0436"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

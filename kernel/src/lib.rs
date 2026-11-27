@@ -12,17 +12,12 @@ use ostd::prelude::*;
 use ostd::task::{Task, TaskOptions};
 use ostd::timer;
 
-// The buddy frame allocator OSDK ships for client kernels; OSTD calls it
-// for every frame allocation.
 #[ostd::global_frame_allocator]
 static FRAME_ALLOCATOR: osdk_frame_allocator::FrameAllocator = osdk_frame_allocator::FrameAllocator;
 
-// The slab heap built on OSTD's Slab and HeapSlot; OSTD calls it for every
-// heap allocation.
 #[ostd::global_heap_allocator]
 static HEAP_ALLOCATOR: osdk_heap_allocator::HeapAllocator = osdk_heap_allocator::HeapAllocator;
 
-// Map allocation sizes to the slab slot sizes the heap serves.
 #[ostd::global_heap_allocator_slot_map]
 const fn slot_map(layout: Layout) -> Option<SlotInfo> {
     osdk_heap_allocator::type_from_layout(layout)
@@ -30,6 +25,10 @@ const fn slot_map(layout: Layout) -> Option<SlotInfo> {
 
 static WORKERS_DONE: AtomicUsize = AtomicUsize::new(0);
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
+
+// If the timer or the workers cannot finish within this many yields,
+// something is broken; report it instead of hanging forever.
+const MAX_WAIT_ROUNDS: usize = 1000;
 
 fn worker(name: &'static str, rounds: usize) {
     for i in 0..rounds {
@@ -48,24 +47,33 @@ fn worker(name: &'static str, rounds: usize) {
 
 // The kernel entry runs in OSTD's bootstrap context, which is not a
 // schedulable task; waiting there would never resume. Everything that
-// needs to interleave with other tasks runs here instead, and this task
-// ends the kernel when the demo is done.
+// needs to interleave with other tasks runs here instead.
 fn demo_main() {
-    // Counts periodic timer interrupts so the demo can show that the
-    // kernel clock ticks while tasks run. The callback runs with
-    // interrupts off, so it only touches an atomic counter.
+    // Counts periodic timer interrupts. The callback runs with interrupts
+    // off, so it only touches an atomic counter. The kernel currently runs
+    // single-CPU, so this per-CPU registration covers the demo's CPU.
     timer::register_callback_on_cpu(|| {
         TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
     });
 
-    let spawned = [
-        TaskOptions::new(|| worker("alpha", 3)).spawn().unwrap(),
-        TaskOptions::new(|| worker("beta", 3)).spawn().unwrap(),
-        TaskOptions::new(|| worker("gamma", 3)).spawn().unwrap(),
-    ];
-    println!("spawned {} worker tasks", spawned.len());
+    let names = ["alpha", "beta", "gamma"];
+    for name in names {
+        if let Err(e) = TaskOptions::new(move || worker(name, 3)).spawn() {
+            panic!("failed to spawn worker {}: {:?}", name, e);
+        }
+    }
+    println!("spawned 3 worker tasks");
 
+    let mut rounds = 0;
     while WORKERS_DONE.load(Ordering::Relaxed) < 3 || TIMER_TICKS.load(Ordering::Relaxed) < 10 {
+        rounds += 1;
+        if rounds > MAX_WAIT_ROUNDS {
+            panic!(
+                "demo did not finish: workers done {}, timer ticks {}",
+                WORKERS_DONE.load(Ordering::Relaxed),
+                TIMER_TICKS.load(Ordering::Relaxed)
+            );
+        }
         Task::yield_now();
     }
     println!(
@@ -90,7 +98,9 @@ fn kernel_main() {
     );
     assert_eq!(sum, 6048);
 
-    TaskOptions::new(demo_main).spawn().unwrap();
+    if let Err(e) = TaskOptions::new(demo_main).spawn() {
+        panic!("failed to spawn the demo task: {:?}", e);
+    }
 }
 
 #[cfg(ktest)]
