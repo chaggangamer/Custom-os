@@ -6,7 +6,7 @@ The kernel is built on the [OSTD](https://github.com/asterinas/asterinas) framew
 
 ## Status
 
-The kernel boots in QEMU and prints over the serial console. Drivers, a filesystem, and a desktop follow.
+The kernel boots in QEMU, allocates heap and physical memory, runs tasks under a scheduler, and counts periodic timer interrupts. Drivers, a filesystem, and a desktop follow.
 
 ## Quick start
 

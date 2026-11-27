@@ -6,7 +6,7 @@ extern crate alloc;
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use ostd::mm::heap::SlotInfo;
 use ostd::prelude::*;
 use ostd::task::{Task, TaskOptions};
@@ -33,8 +33,7 @@ static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
 
 fn worker(name: &'static str, rounds: usize) {
     for i in 0..rounds {
-        let mut scratch: Vec<u32> = Vec::new();
-        scratch.push(i as u32);
+        let scratch = vec![i as u32];
         println!(
             "task {}: round {}, heap in use {} bytes",
             name,
@@ -81,10 +80,7 @@ fn demo_main() {
 fn kernel_main() {
     println!("Hello world from guest kernel!");
 
-    let mut numbers: Vec<u32> = Vec::new();
-    for i in 0..64 {
-        numbers.push(i * 3);
-    }
+    let numbers: Vec<u32> = (0..64).map(|i| i * 3).collect();
     let sum: u32 = numbers.iter().sum();
     println!(
         "heap: allocated {} values, sum {} (expected {})",
