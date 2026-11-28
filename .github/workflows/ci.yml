@@ -38,9 +38,21 @@ jobs:
         working-directory: kernel
         run: cargo osdk build
 
+      - name: Audit build lockfile
+        working-directory: kernel
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file target/osdk/kernel-run-base/Cargo.lock
+
       - name: Kernel unit tests
         working-directory: kernel
         run: cargo osdk test
+
+      - name: Audit test lockfile
+        working-directory: kernel
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file target/osdk/kernel-test-base/Cargo.lock
 
       - name: Format check
         working-directory: kernel

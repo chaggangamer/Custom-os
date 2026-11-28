@@ -78,9 +78,9 @@ fn find_virtio_block() -> Result<(u8, u8, u8, u16), PciError> {
 // Ten seconds is generous on a healthy QEMU guest.
 const MAX_WAIT_JIFFIES: u64 = 10_000;
 // Second bound for a timer that stops advancing entirely. On a healthy guest
-// the loop exits once ten ticks arrive, within the first few dozen
-// milliseconds and after only a few thousand switches, so this bound can
-// never fire there; it only fires when nothing else can make progress.
+// the loop exits once ten ticks arrive, so this bound only fires when
+// nothing else can make progress. It is a practical backstop, not a
+// calibrated measurement.
 const MAX_WAIT_YIELDS: usize = 1_000_000;
 
 fn worker(name: &'static str, rounds: usize) {

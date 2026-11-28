@@ -48,6 +48,12 @@ audited one are pinned exactly in `kernel/Cargo.toml` (currently `unwinding`
 and `zerocopy`); bump such a pin deliberately and re-run audit and deny with
 it.
 
+Both generated lockfiles are audited in CI with `cargo audit --file`.
+`cargo deny` cannot run against the generated workspace: OSDK's template does
+not set a licence for the synthesized `kernel-osdk-bin` crate, so the
+licences check fails there for a structural reason rather than a dependency
+one. `cargo deny` therefore stays on `kernel/Cargo.lock`.
+
 ## 4. One-time local firmware setup
 
 The kernel boots through UEFI. QEMU needs the OVMF firmware code (read-only, from the system package) and a writable NVRAM copy per checkout:
