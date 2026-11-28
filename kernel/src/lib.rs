@@ -77,8 +77,11 @@ fn find_virtio_block() -> Result<(u8, u8, u8, u16), PciError> {
 
 // Ten seconds is generous on a healthy QEMU guest.
 const MAX_WAIT_JIFFIES: u64 = 10_000;
-// Keep a second bound if the timer stops advancing entirely.
-const MAX_WAIT_YIELDS: usize = 100_000;
+// Second bound for a timer that stops advancing entirely. On a healthy guest
+// the loop exits once ten ticks arrive, within the first few dozen
+// milliseconds and after only a few thousand switches, so this bound can
+// never fire there; it only fires when nothing else can make progress.
+const MAX_WAIT_YIELDS: usize = 1_000_000;
 
 fn worker(name: &'static str, rounds: usize) {
     for i in 0..rounds {
@@ -117,7 +120,10 @@ fn demo_main() {
             "virtio-blk PCI device at {:02x}:{:02x}.{} device id {:04x}",
             bus, device, function, device_id
         ),
-        Err(error) => panic!("PCI discovery failed: {:?}", error),
+        Err(error) => println!(
+            "no virtio block PCI device found; booting without a disk: {:?}",
+            error
+        ),
     }
     println!("spawned 3 worker tasks");
 

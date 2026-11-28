@@ -27,6 +27,7 @@ Hello world from guest kernel!
 
 ```
 kernel/    core kernel
+scripts/   helper scripts for building and testing
 docs/      documentation
 ```
 

@@ -49,8 +49,8 @@ cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 
 ## 5. Build and run
 
-Running and testing the kernel also reads a disposable test disk; create it once
-per checkout from the repository root:
+Running and testing the kernel reads a disposable test disk; run the script
+from the repository root before each test session to get a freshly zeroed disk:
 
     ./scripts/create-test-disk.sh
 
