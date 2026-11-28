@@ -220,6 +220,7 @@ dependencies = [
  "osdk-heap-allocator",
  "ostd",
  "unwinding",
+ "zerocopy",
 ]
 
 [[package]]
