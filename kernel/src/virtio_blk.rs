@@ -2,13 +2,12 @@
 //!
 //! PCI configuration space is read through OSTD IoPort, device registers
 //! through OSTD IoMem, and every DMA buffer lives in DmaCoherent. The driver
-//! follows the VirtIO 1.2 CSD01 rules recorded in docs/ai/DECISIONS.md and
-//! treats every value that comes from the device as untrusted.
+//! follows VirtIO 1.2 CSD01 (sections cited inline) and treats every value
+//! that comes from the device as untrusted.
 //!
 //! The kernel currently only probes the disk at boot; the read path is
 //! exercised by the ktest suite, so parts of this module are intentionally
 //! unused outside tests.
-#![cfg_attr(not(ktest), allow(dead_code))]
 
 use core::sync::atomic::{Ordering, fence};
 
@@ -16,7 +15,7 @@ use ostd::arch::device::io_port::ReadWriteAccess;
 use ostd::io::{IoMem, IoPort};
 use ostd::mm::dma::DmaCoherent;
 use ostd::mm::io::util::HasVmReaderWriter;
-use ostd::mm::{HasPaddr, VmIo, VmIoOnce, VmReader, VmWriter};
+use ostd::mm::{HasPaddr, VmIoOnce, VmReader, VmWriter};
 use ostd::prelude::*;
 use ostd::sync::Mutex;
 use ostd::task::Task;
@@ -33,20 +32,24 @@ const PCI_COMMAND_MASTER: u32 = 1 << 2;
 const PCI_STATUS_CAP_LIST: u32 = 1 << 4;
 const PCI_CAP_VENDOR: u8 = 0x09;
 const PCI_MAX_CAP_HOPS: usize = 48;
+// Standard PCI config space is 256 bytes; capabilities live in the vendor
+// defined area after the 64-byte header.
+const PCI_CONFIG_SPACE_SIZE: usize = 256;
+const PCI_BAR_COUNT: u8 = 6;
 const VIRTIO_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_CAP_NOTIFY_CFG: u8 = 2;
 const VIRTIO_CAP_DEVICE_CFG: u8 = 4;
 const VIRTIO_VENDOR_ID: u16 = 0x1af4;
 const VIRTIO_BLOCK_DEVICE_ID: u16 = 0x1042;
-const PCI_BAR_COUNT: u8 = 6;
 
 // Common configuration registers, offsets follow the field order in spec
-// 4.1.5.3.
+// 4.1.5.3. 64-bit fields are written as two 32-bit halves (spec 4.1.3.1).
 const OFF_DEVICE_FEATURE_SELECT: usize = 0x00;
 const OFF_DEVICE_FEATURE: usize = 0x04;
 const OFF_DRIVER_FEATURE_SELECT: usize = 0x08;
 const OFF_DRIVER_FEATURE: usize = 0x0c;
 const OFF_DEVICE_STATUS: usize = 0x14;
+const OFF_CONFIG_GENERATION: usize = 0x15;
 const OFF_QUEUE_SELECT: usize = 0x16;
 const OFF_QUEUE_SIZE: usize = 0x18;
 const OFF_QUEUE_ENABLE: usize = 0x1c;
@@ -60,7 +63,6 @@ const STATUS_ACKNOWLEDGE: u8 = 1;
 const STATUS_DRIVER: u8 = 2;
 const STATUS_DRIVER_OK: u8 = 4;
 const STATUS_FEATURES_OK: u8 = 8;
-const STATUS_FAILED: u8 = 128;
 
 // VIRTIO_F_VERSION_1 is feature bit 32 (spec section 6), seen as bit 0 of
 // the selected upper feature word.
@@ -78,21 +80,36 @@ const QUEUE_SIZE_MAX: u16 = 32768;
 const QUEUE_SIZE_CAP: u16 = 16;
 // Every poll runs against a two second deadline on the OSTD timer.
 const MAX_POLL_JIFFIES: u64 = 2_000;
-// Sanity bound for a notify capability extent.
-const NOTIFY_EXTENT_MAX: u64 = 64 << 20;
+// Fallback bound for a timer that stops advancing entirely. A healthy guest
+// completes each poll within a handful of timer ticks, far before a million
+// task switches, so this cannot fire there; it only fires when nothing else
+// can make progress. It is a backstop, not a calibrated measurement.
+const MAX_POLL_YIELDS: usize = 1_000_000;
+// The device configuration may change under us; retry the generation check a
+// bounded number of times (spec 2.5.1).
+const CONFIG_GENERATION_RETRIES: usize = 8;
 
+#[cfg_attr(not(ktest), allow(dead_code))]
 // VIRTIO_BLK_T_IN (spec 5.2.6.1): read from the disk.
 const REQ_TYPE_IN: u32 = 0;
+// The device writes the status byte after the data; a full successful read
+// therefore writes exactly data plus one status byte.
+const COMPLETION_LEN: u32 = (SECTOR_SIZE + 1) as u32;
+// Prefill value for the status byte so a device that never writes it cannot
+// leave a zero (success) behind from an earlier request.
+const STATUS_UNSET: u8 = 0xff;
 
 /// Errors from scanning the PCI bus.
-#[derive(Debug)]
+#[cfg_attr(not(ktest), allow(dead_code))]
+#[derive(Debug, Clone)]
 pub enum PciError {
     PortUnavailable,
     NoVirtioBlockDevice,
 }
 
 /// Errors from opening or using the block device.
-#[derive(Debug)]
+#[cfg_attr(not(ktest), allow(dead_code))]
+#[derive(Debug, Clone)]
 pub enum BlkError {
     Pci(PciError),
     CapabilityWalk(&'static str),
@@ -136,6 +153,57 @@ pub fn find_virtio_block() -> Result<(u8, u8, u8, u16), PciError> {
         }
     }
     Err(PciError::NoVirtioBlockDevice)
+}
+
+/// Validates one vendor capability before it is used. Everything except
+/// `ptr` originates from the device and is untrusted. Returns an error when
+/// the capability cannot be trusted or does not fit config space.
+fn validate_capability(
+    ptr: u8,
+    cfg_type: u8,
+    cap_len: u8,
+    bar: u8,
+    offset: u32,
+    length: u32,
+) -> Result<(), BlkError> {
+    // PCI capabilities are dword aligned (bits 1:0 of the pointer are
+    // reserved and must be zero).
+    if !ptr.is_multiple_of(4) {
+        return Err(BlkError::CapabilityWalk("capability pointer is unaligned"));
+    }
+    if usize::from(ptr) < 0x40 {
+        return Err(BlkError::CapabilityWalk(
+            "capability pointer inside the standard header",
+        ));
+    }
+    // The whole capability must fit inside config space.
+    let end = usize::from(ptr)
+        .checked_add(usize::from(cap_len))
+        .ok_or(BlkError::CapabilityWalk("capability length overflows"))?;
+    if end > PCI_CONFIG_SPACE_SIZE {
+        return Err(BlkError::CapabilityWalk(
+            "capability extends past config space",
+        ));
+    }
+    // struct virtio_pci_cap is 16 bytes; the notify capability carries four
+    // more bytes for the multiplier (spec 4.1.4.1, 4.1.4.4).
+    let min_len = if cfg_type == VIRTIO_CAP_NOTIFY_CFG {
+        20
+    } else {
+        16
+    };
+    if usize::from(cap_len) < min_len {
+        return Err(BlkError::CapabilityWalk("capability length too small"));
+    }
+    if bar >= PCI_BAR_COUNT {
+        return Err(BlkError::Bar("capability points past the BARs"));
+    }
+    // The declared extent must not overflow a u64 when added to a BAR base.
+    let extent = u64::from(offset).checked_add(u64::from(length));
+    if extent.is_none() {
+        return Err(BlkError::CapabilityWalk("capability extent overflows"));
+    }
+    Ok(())
 }
 
 /// Holds the two PCI configuration ports for one device so config space can
@@ -224,7 +292,8 @@ impl VirtioCaps {
 impl PciAccess {
     /// Walks the vendor capability list. The walk is bounded by a hop limit
     /// and a visited set so a looping or malformed list fails instead of
-    /// hanging (spec 4.1.4, 4.1.5.1.1).
+    /// hanging (spec 4.1.4, 4.1.5.1.1). All pointer arithmetic uses checked
+    /// operations on device-derived values.
     fn walk_caps(&self) -> Result<VirtioCaps, BlkError> {
         // The status register occupies the upper half of the dword at 0x04.
         let status_word = self.read_word(PCI_STATUS) >> 16;
@@ -237,7 +306,6 @@ impl PciAccess {
         let mut caps = VirtioCaps::default();
         let mut hops = 0;
         while ptr != 0 {
-            // Capabilities live after the standard 64-byte config header.
             if ptr < 0x40 || hops >= PCI_MAX_CAP_HOPS {
                 return Err(BlkError::CapabilityWalk(
                     "capability pointer out of range or too many hops",
@@ -252,26 +320,36 @@ impl PciAccess {
             let base = self.read_word(ptr);
             if base as u8 == PCI_CAP_VENDOR {
                 let cfg_type = (base >> 24) as u8;
-                let offset = self.read_word(ptr + 8);
-                let length = self.read_word(ptr + 12);
-                let multiplier = self.read_word(ptr + 16);
+                let cap_len = ((base >> 16) & 0xff) as u8;
+                // Offsets within the capability, checked because the pointer
+                // is device-supplied.
+                let offset_word_off = ptr
+                    .checked_add(8)
+                    .ok_or(BlkError::CapabilityWalk("offset overflows"))?;
+                let length_word_off = ptr
+                    .checked_add(12)
+                    .ok_or(BlkError::CapabilityWalk("length overflows"))?;
+                let offset = self.read_word(offset_word_off);
+                let length = self.read_word(length_word_off);
                 // The bar field is the first byte of the dword at ptr+4
                 // (struct virtio_pci_cap, spec 4.1.4.1).
-                let bar_word = self.read_word(ptr + 4);
+                let bar_word_off = ptr
+                    .checked_add(4)
+                    .ok_or(BlkError::CapabilityWalk("bar overflows"))?;
+                let bar = self.read_word(bar_word_off) as u8;
+                validate_capability(ptr, cfg_type, cap_len, bar, offset, length)?;
                 let cap = VirtioCap {
-                    bar: bar_word as u8,
+                    bar,
                     offset,
                     length,
-                    multiplier,
+                    // The multiplier only exists on notify capabilities; the
+                    // read below may cross into other config space when the
+                    // capability is shorter, and is ignored there.
+                    multiplier: self.read_word(
+                        ptr.checked_add(16)
+                            .ok_or(BlkError::CapabilityWalk("multiplier overflows"))?,
+                    ),
                 };
-                // bar, offset and length come from the device; check them
-                // before any mapping decision.
-                if cap.bar >= PCI_BAR_COUNT {
-                    return Err(BlkError::Bar("capability points past the BARs"));
-                }
-                if u64::from(cap.offset) + u64::from(cap.length) > u64::from(u32::MAX) {
-                    return Err(BlkError::CapabilityWalk("capability extent overflows"));
-                }
                 match cfg_type {
                     VIRTIO_CAP_COMMON_CFG => caps.common = Some(cap),
                     VIRTIO_CAP_NOTIFY_CFG => caps.notify = Some(cap),
@@ -296,10 +374,13 @@ impl PciAccess {
         }
         let base = u64::from(low & 0xffff_fff0);
         if (low >> 1) & 0x3 == 0x2 {
-            if bar + 1 >= PCI_BAR_COUNT {
+            let upper = bar
+                .checked_add(1)
+                .ok_or(BlkError::Bar("BAR index overflow"))?;
+            if upper >= PCI_BAR_COUNT {
                 return Err(BlkError::Bar("64-bit BAR has no upper word"));
             }
-            let high = u64::from(self.read_word(PCI_BAR0 + 4 * bar + 4));
+            let high = u64::from(self.read_word(PCI_BAR0 + 4 * upper));
             Ok(base | (high << 32))
         } else {
             Ok(base)
@@ -307,29 +388,29 @@ impl PciAccess {
     }
 }
 
-/// Maps one capability's declared range inside its BAR. IoMem::acquire
-/// rejects ranges outside the I/O memory allocator, so device-declared
-/// extents stay bounded.
+/// Maps one capability's declared range inside its BAR.
+///
+/// BAR sizes are not probed: probing requires writing to the BAR registers
+/// with decoding disabled, which this driver does not do. The mapping is
+/// bounded only by the OSTD I/O memory allocator windows and by the checks
+/// in `validate_capability`.
 fn map_cap(pci: &PciAccess, cap: &VirtioCap, min_length: u32) -> Result<IoMem, BlkError> {
     if cap.length < min_length {
         return Err(BlkError::CapabilityWalk("capability length too small"));
     }
     let base = pci.bar_base(cap.bar)?;
-    if base == 0 {
-        return Err(BlkError::Bar("BAR base is zero"));
+    let start = base
+        .checked_add(u64::from(cap.offset))
+        .ok_or(BlkError::CapabilityWalk("mapping address overflows"))?;
+    let end = start
+        .checked_add(u64::from(cap.length))
+        .ok_or(BlkError::CapabilityWalk("mapping end overflows"))?;
+    if end > usize::MAX as u64 {
+        return Err(BlkError::CapabilityWalk(
+            "mapping does not fit the platform",
+        ));
     }
-    let start = (base + u64::from(cap.offset)) as usize;
-    let end = start + cap.length as usize;
-    match IoMem::acquire(start..end) {
-        Ok(mem) => Ok(mem),
-        Err(e) => {
-            println!(
-                "debug: map failed bar {} base {:#x} offset {:#x} length {:#x} err {:?}",
-                cap.bar, base, cap.offset, cap.length, e
-            );
-            Err(BlkError::Map)
-        }
-    }
+    IoMem::acquire(start as usize..end as usize).map_err(|_| BlkError::Map)
 }
 
 fn deadline() -> Jiffies {
@@ -338,16 +419,47 @@ fn deadline() -> Jiffies {
     d
 }
 
+fn poll_expired(d: &Jiffies, yields: usize) -> bool {
+    Jiffies::elapsed().as_u64() >= d.as_u64() || yields > MAX_POLL_YIELDS
+}
+
 fn set_status(common: &IoMem, status: u8) -> Result<(), BlkError> {
     common
         .write_once::<u8>(OFF_DEVICE_STATUS, &status)
         .map_err(|_| BlkError::Register)
 }
 
-fn poll_expired(d: &Jiffies) -> bool {
-    Jiffies::elapsed().as_u64() >= d.as_u64()
+#[cfg_attr(not(ktest), allow(dead_code))]
+/// Validates a used ring completion without touching any hardware, so the
+/// rules can be tested directly. `id` must match the single chain head the
+/// driver submits, the status byte must be zero, and a full successful read
+/// writes exactly data plus the status byte.
+fn check_completion(id: u32, len: u32, status: u8) -> Result<(), BlkError> {
+    if id != 0 {
+        return Err(BlkError::Protocol(
+            "used ring id does not match the request",
+        ));
+    }
+    if status != 0 {
+        return Err(BlkError::Protocol("device reported an error status"));
+    }
+    if len != COMPLETION_LEN {
+        return Err(BlkError::Protocol("used ring length is unexpected"));
+    }
+    Ok(())
 }
 
+#[cfg_attr(not(ktest), allow(dead_code))]
+/// The used ring index must advance by exactly one per request; anything
+/// else means we have lost sync with the device.
+fn check_used_index(seen: u16, expected: u16) -> Result<(), BlkError> {
+    if seen != expected {
+        return Err(BlkError::Protocol("used ring index jumped unexpectedly"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(ktest), allow(dead_code))]
 /// A read-only virtio block device over PCI. One request at a time.
 pub struct VirtioBlk {
     pci: PciAccess,
@@ -367,10 +479,49 @@ pub struct VirtioBlk {
     dead: bool,
 }
 
+/// Cleans up a half-finished open: reset the device with a bounded poll and
+/// free the DMA memory only when the reset was confirmed; otherwise leak it
+/// on purpose. Dropping the guard with all fields taken is a no-op.
+struct OpenGuard {
+    common: Option<IoMem>,
+    driver_area: Option<DmaCoherent>,
+    device_area: Option<DmaCoherent>,
+    req_buffer: Option<DmaCoherent>,
+}
+
+impl OpenGuard {
+    fn common(&self) -> Result<&IoMem, BlkError> {
+        self.common
+            .as_ref()
+            .ok_or(BlkError::Protocol("guard common mapping missing"))
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let Some(common) = self.common.take() else {
+            return;
+        };
+        let confirmed = VirtioBlk::reset_and_confirm(&common);
+        let areas = [
+            self.driver_area.take(),
+            self.device_area.take(),
+            self.req_buffer.take(),
+        ];
+        for area in areas.into_iter().flatten() {
+            if confirmed {
+                drop(area);
+            } else {
+                core::mem::forget(area);
+            }
+        }
+    }
+}
+
 impl VirtioBlk {
     /// Finds the device, brings it through the spec init sequence and sets up
-    /// queue 0. On failure the device is reset (bounded) and the queue DMA
-    /// memory is only freed when the reset was confirmed.
+    /// queue 0. Every failure path after the device is touched goes through
+    /// the OpenGuard, so no path can skip the reset-or-leak rule.
     pub fn open() -> Result<Self, BlkError> {
         let (bus, device, function, _) = find_virtio_block().map_err(BlkError::Pci)?;
         let pci = PciAccess::open(bus, device, function).map_err(BlkError::Pci)?;
@@ -390,11 +541,20 @@ impl VirtioBlk {
         let device_cap = caps.device()?;
 
         let common = map_cap(&pci, common_cap, 0x38)?;
+        let mut guard = OpenGuard {
+            common: Some(common),
+            driver_area: None,
+            device_area: None,
+            req_buffer: None,
+        };
+        // Clone the mapping handle so the guard keeps its own for cleanup.
+        let common = guard.common()?.clone();
 
         // Reset and wait for the device to acknowledge it (spec 2.4, 4.1.5.3).
         common
             .write_once::<u8>(OFF_DEVICE_STATUS, &0)
             .map_err(|_| BlkError::Register)?;
+        let mut yields = 0usize;
         let d = deadline();
         loop {
             let status: u8 = common
@@ -403,9 +563,10 @@ impl VirtioBlk {
             if status == 0 {
                 break;
             }
-            if poll_expired(&d) {
+            if poll_expired(&d, yields) {
                 return Err(BlkError::Timeout("device reset"));
             }
+            yields += 1;
             Task::yield_now();
         }
 
@@ -413,7 +574,7 @@ impl VirtioBlk {
 
         // Feature negotiation: accept only VIRTIO_F_VERSION_1 (spec 2.2.3,
         // section 6). A device that does not offer it is legacy and out of
-        // scope here.
+        // scope here. Errors from here on leave the cleanup to the guard.
         common
             .write_once::<u32>(OFF_DEVICE_FEATURE_SELECT, &0)
             .map_err(|_| BlkError::Register)?;
@@ -427,10 +588,6 @@ impl VirtioBlk {
             .read_once(OFF_DEVICE_FEATURE)
             .map_err(|_| BlkError::Register)?;
         if features_high & FEATURE_VERSION_1 == 0 {
-            let _ = common.write_once::<u8>(
-                OFF_DEVICE_STATUS,
-                &(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FAILED),
-            );
             return Err(BlkError::Protocol(
                 "device does not offer VIRTIO_F_VERSION_1",
             ));
@@ -456,10 +613,6 @@ impl VirtioBlk {
             .read_once(OFF_DEVICE_STATUS)
             .map_err(|_| BlkError::Register)?;
         if status & STATUS_FEATURES_OK == 0 {
-            let _ = common.write_once::<u8>(
-                OFF_DEVICE_STATUS,
-                &(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FAILED),
-            );
             return Err(BlkError::Protocol("device rejected the feature set"));
         }
 
@@ -471,10 +624,6 @@ impl VirtioBlk {
             .read_once(OFF_QUEUE_SIZE)
             .map_err(|_| BlkError::Register)?;
         if max_size == 0 || !max_size.is_power_of_two() || max_size > QUEUE_SIZE_MAX {
-            let _ = common.write_once::<u8>(
-                OFF_DEVICE_STATUS,
-                &(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FAILED),
-            );
             return Err(BlkError::Protocol("queue 0 size is unusable"));
         }
         let queue_size = max_size.min(QUEUE_SIZE_CAP);
@@ -484,183 +633,132 @@ impl VirtioBlk {
 
         // DMA areas: descriptors and the available ring form the driver
         // area, the used ring lives in its own device area.
-        let driver_area = DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?;
-        let device_area = DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?;
-        let req_buffer = DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?;
+        guard.driver_area = Some(DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?);
+        guard.device_area = Some(DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?);
+        guard.req_buffer = Some(DmaCoherent::alloc(1, true).map_err(|_| BlkError::Register)?);
+        let driver_area = guard
+            .driver_area
+            .as_ref()
+            .ok_or(BlkError::Protocol("driver area missing"))?;
+        let device_area = guard
+            .device_area
+            .as_ref()
+            .ok_or(BlkError::Protocol("device area missing"))?;
 
         let desc_bytes = DESC_SIZE * queue_size as usize;
         let driver_base = u64::try_from(driver_area.paddr()).unwrap_or(u64::MAX);
         let device_base = u64::try_from(device_area.paddr()).unwrap_or(u64::MAX);
-        let queue_setup = (|| -> Result<(), BlkError> {
-            common
-                .write_once::<u64>(OFF_QUEUE_DESC, &driver_base)
-                .map_err(|_| BlkError::Register)?;
-            common
-                .write_once::<u64>(OFF_QUEUE_DRIVER, &(driver_base + desc_bytes as u64))
-                .map_err(|_| BlkError::Register)?;
-            common
-                .write_once::<u64>(OFF_QUEUE_DEVICE, &device_base)
-                .map_err(|_| BlkError::Register)?;
-            Ok(())
-        })();
-        if let Err(e) = queue_setup {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                e,
-            ));
-        }
+        // 64-bit fields are written as low half then high half with 32-bit
+        // accesses (spec 4.1.3.1).
+        common
+            .write_once::<u32>(OFF_QUEUE_DESC, &(driver_base as u32))
+            .map_err(|_| BlkError::Register)?;
+        common
+            .write_once::<u32>(OFF_QUEUE_DESC + 4, &((driver_base >> 32) as u32))
+            .map_err(|_| BlkError::Register)?;
+        common
+            .write_once::<u32>(
+                OFF_QUEUE_DRIVER,
+                &((driver_base + desc_bytes as u64) as u32),
+            )
+            .map_err(|_| BlkError::Register)?;
+        common
+            .write_once::<u32>(
+                OFF_QUEUE_DRIVER + 4,
+                &(((driver_base + desc_bytes as u64) >> 32) as u32),
+            )
+            .map_err(|_| BlkError::Register)?;
+        common
+            .write_once::<u32>(OFF_QUEUE_DEVICE, &(device_base as u32))
+            .map_err(|_| BlkError::Register)?;
+        common
+            .write_once::<u32>(OFF_QUEUE_DEVICE + 4, &((device_base >> 32) as u32))
+            .map_err(|_| BlkError::Register)?;
 
         let notify_off: u16 = common
             .read_once(OFF_QUEUE_NOTIFY_OFF)
             .map_err(|_| BlkError::Register)?;
         let multiplier = notify_cap.multiplier;
         if multiplier != 0 && (!multiplier.is_power_of_two() || multiplier > 4096) {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                BlkError::Protocol("notify multiplier is invalid"),
-            ));
+            return Err(BlkError::Protocol("notify multiplier is invalid"));
         }
-        let extent =
-            u64::from(notify_cap.offset) + (u64::from(notify_off) + 1) * u64::from(multiplier) + 2;
-        if extent > NOTIFY_EXTENT_MAX {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                BlkError::Protocol("notify extent is implausible"),
+        // The notify window this queue needs must fit the capability length
+        // (spec 4.1.4.4: cap.length >= queue_notify_off * multiplier + 2).
+        let needed = u64::from(notify_off) * u64::from(multiplier) + 2;
+        if u64::from(notify_cap.length) < needed {
+            return Err(BlkError::CapabilityWalk(
+                "notify capability is too short for this queue",
             ));
         }
         let notify_base = pci.bar_base(notify_cap.bar)?;
-        if notify_base == 0 {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                BlkError::Bar("notify BAR base is zero"),
-            ));
-        }
-        let notify_start = (notify_base + u64::from(notify_cap.offset)) as usize;
-        let notify_end = (notify_base + extent) as usize;
-        let notify = match IoMem::acquire(notify_start..notify_end) {
-            Ok(n) => n,
-            Err(_) => {
-                return Err(Self::abort_open(
-                    common,
-                    driver_area,
-                    device_area,
-                    req_buffer,
-                    BlkError::Map,
-                ));
-            }
-        };
+        let notify_start = notify_base
+            .checked_add(u64::from(notify_cap.offset))
+            .ok_or(BlkError::CapabilityWalk("notify mapping overflows"))?;
+        let notify_end = notify_start
+            .checked_add(needed)
+            .ok_or(BlkError::CapabilityWalk("notify mapping overflows"))?;
+        let notify = IoMem::acquire(notify_start as usize..notify_end as usize)
+            .map_err(|_| BlkError::Map)?;
         let notify_queue_offset = u64::from(notify_off) as usize * multiplier as usize;
 
         // Enable the queue, then mark the driver ready.
-        if common.write_once::<u16>(OFF_QUEUE_ENABLE, &1).is_err() {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                BlkError::Register,
-            ));
-        }
+        common
+            .write_once::<u16>(OFF_QUEUE_ENABLE, &1)
+            .map_err(|_| BlkError::Register)?;
         set_status(
             &common,
             STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
         )?;
 
-        let device_cfg = match map_cap(&pci, device_cap, 8) {
-            Ok(cfg) => Some(cfg),
-            Err(e) => {
-                return Err(Self::abort_open(
-                    common,
-                    driver_area,
-                    device_area,
-                    req_buffer,
-                    e,
-                ));
+        // The disk capacity is a 64-bit device configuration field: read it
+        // as two 32-bit halves behind the configuration generation check
+        // (spec 4.1.3.1, 2.5.1).
+        let device_cfg = map_cap(&pci, device_cap, 8)?;
+        let mut capacity = None;
+        for _ in 0..CONFIG_GENERATION_RETRIES {
+            let before: u8 = common
+                .read_once(OFF_CONFIG_GENERATION)
+                .map_err(|_| BlkError::Register)?;
+            let low: u32 = device_cfg.read_once(0).map_err(|_| BlkError::Register)?;
+            let high: u32 = device_cfg.read_once(4).map_err(|_| BlkError::Register)?;
+            let after: u8 = common
+                .read_once(OFF_CONFIG_GENERATION)
+                .map_err(|_| BlkError::Register)?;
+            if before == after {
+                capacity = Some(u64::from(low) | (u64::from(high) << 32));
+                break;
             }
-        };
-        let capacity: u64 = match device_cfg.as_ref() {
-            Some(cfg) => match cfg.read_val(0) {
-                Ok(c) => c,
-                Err(_) => {
-                    return Err(Self::abort_open(
-                        common,
-                        driver_area,
-                        device_area,
-                        req_buffer,
-                        BlkError::Register,
-                    ));
-                }
-            },
-            None => {
-                return Err(Self::abort_open(
-                    common,
-                    driver_area,
-                    device_area,
-                    req_buffer,
-                    BlkError::CapabilityWalk("device configuration missing"),
-                ));
-            }
-        };
+        }
+        let capacity = capacity.ok_or(BlkError::Timeout("capacity stayed unstable"))?;
         if capacity == 0 || capacity > (1u64 << 48) {
-            return Err(Self::abort_open(
-                common,
-                driver_area,
-                device_area,
-                req_buffer,
-                BlkError::Protocol("disk capacity is implausible"),
-            ));
+            return Err(BlkError::Protocol("disk capacity is implausible"));
         }
 
+        // Hand ownership over to the driver; the guard now holds nothing.
+        let (driver_area, device_area, req_buffer) = (
+            guard.driver_area.take(),
+            guard.device_area.take(),
+            guard.req_buffer.take(),
+        );
+        let common = guard
+            .common
+            .take()
+            .ok_or(BlkError::Protocol("guard common mapping missing"))?;
         Ok(Self {
             pci,
             common,
             notify,
             notify_queue_offset,
             queue_size,
-            driver_area: Some(driver_area),
-            device_area: Some(device_area),
-            req_buffer: Some(req_buffer),
+            driver_area,
+            device_area,
+            req_buffer,
             desc_bytes,
             avail_idx: 0,
             last_used_idx: 0,
             capacity,
             dead: false,
         })
-    }
-
-    /// Aborts a half-finished open: reset the device with a bounded poll and
-    /// free the DMA memory only when the reset was confirmed; otherwise leak
-    /// it on purpose. Returns the original error.
-    fn abort_open(
-        common: IoMem,
-        driver_area: DmaCoherent,
-        device_area: DmaCoherent,
-        req_buffer: DmaCoherent,
-        error: BlkError,
-    ) -> BlkError {
-        if Self::reset_and_confirm(&common) {
-            drop(driver_area);
-            drop(device_area);
-            drop(req_buffer);
-        } else {
-            core::mem::forget(driver_area);
-            core::mem::forget(device_area);
-            core::mem::forget(req_buffer);
-        }
-        drop(common);
-        error
     }
 
     /// Writes 0 to device_status and waits a bounded time for the device to
@@ -670,10 +768,12 @@ impl VirtioBlk {
             return false;
         }
         let d = deadline();
-        while !poll_expired(&d) {
+        let mut yields = 0usize;
+        while !poll_expired(&d, yields) {
             if let Ok(0) = common.read_once::<u8>(OFF_DEVICE_STATUS) {
                 return true;
             }
+            yields += 1;
             Task::yield_now();
         }
         false
@@ -683,14 +783,17 @@ impl VirtioBlk {
         self.capacity
     }
 
+    #[cfg_attr(not(ktest), allow(dead_code))]
     pub fn queue_size(&self) -> u16 {
         self.queue_size
     }
 
+    #[cfg_attr(not(ktest), allow(dead_code))]
     fn dma_ref(area: &Option<DmaCoherent>) -> Result<&DmaCoherent, BlkError> {
         area.as_ref().ok_or(BlkError::Protocol("driver is dead"))
     }
 
+    #[cfg_attr(not(ktest), allow(dead_code))]
     fn write_desc(
         &self,
         index: usize,
@@ -711,7 +814,9 @@ impl VirtioBlk {
 
     /// Reads one 512-byte sector into `out`. Exactly one request is in
     /// flight; the reused descriptor triple 0,1,2 carries header, data and
-    /// status.
+    /// status. Any failure after the notification marks the driver dead, so
+    /// a half-consumed completion can never be reused.
+    #[cfg_attr(not(ktest), allow(dead_code))]
     pub fn read_sector(
         &mut self,
         sector: u64,
@@ -733,8 +838,14 @@ impl VirtioBlk {
             let mut w = req.writer();
             let copied = w.write(&mut VmReader::from(&header[..]));
             if copied != HEADER_SIZE {
+                self.mark_dead();
                 return Err(BlkError::Protocol("request header write was short"));
             }
+            // Mark the status byte unset so a stale device response cannot
+            // look like a success left over from an earlier request.
+            w.skip(1);
+            w.write_once::<u8>(&STATUS_UNSET)
+                .map_err(|_| BlkError::Register)?;
         }
 
         // Chain: header (device reads), data (device writes), status
@@ -757,21 +868,22 @@ impl VirtioBlk {
         )?;
 
         // Put the chain head in the available ring, publish the new index
-        // behind a release fence, then notify (spec 2.7.13.2, 2.7.13.4).
+        // with a single store behind a release fence, then notify (spec
+        // 2.7.13.2, 2.7.13.4).
         let driver = Self::dma_ref(&self.driver_area)?;
         let slot = (self.avail_idx % self.queue_size) as usize;
         let ring_off = self.desc_bytes + 4 + 2 * slot;
         {
             let mut w = driver.writer();
             w.skip(ring_off);
-            w.write_val::<u16>(&0).map_err(|_| BlkError::Register)?;
+            w.write_once::<u16>(&0).map_err(|_| BlkError::Register)?;
         }
         fence(Ordering::Release);
         let new_avail_idx = self.avail_idx.wrapping_add(1);
         {
             let mut w = driver.writer();
             w.skip(self.desc_bytes + 2);
-            w.write_val::<u16>(&new_avail_idx)
+            w.write_once::<u16>(&new_avail_idx)
                 .map_err(|_| BlkError::Register)?;
         }
         fence(Ordering::Release);
@@ -780,53 +892,57 @@ impl VirtioBlk {
             .map_err(|_| BlkError::Register)?;
         self.avail_idx = new_avail_idx;
 
+        // From here on every failure marks the driver dead: the request is
+        // in flight and must not leave a reusable half-state behind.
+
         // Poll the used ring with an acquire fence; the device writes used
         // entries after it is done with our buffers (spec 2.7.13).
         let device = Self::dma_ref(&self.device_area)?;
         let d = deadline();
+        let mut yields = 0usize;
         loop {
             fence(Ordering::Acquire);
             let mut r = device.reader();
             r.skip(2);
-            let idx: u16 = r.read_val().map_err(|_| BlkError::Register)?;
+            let idx: u16 = r.read_once().map_err(|_| BlkError::Register)?;
             if idx != self.last_used_idx {
                 break;
             }
-            if poll_expired(&d) {
+            if poll_expired(&d, yields) {
                 self.mark_dead();
                 return Err(BlkError::Timeout("used ring never advanced"));
             }
+            yields += 1;
             Task::yield_now();
+        }
+        fence(Ordering::Acquire);
+
+        // The index must have advanced by exactly one.
+        let expected = self.last_used_idx.wrapping_add(1);
+        let mut r = device.reader();
+        r.skip(2);
+        let seen: u16 = r.read_once().map_err(|_| BlkError::Register)?;
+        if check_used_index(seen, expected).is_err() {
+            self.mark_dead();
+            return Err(BlkError::Protocol("used ring index jumped unexpectedly"));
         }
 
         // Read and validate the used element; id and length come from the
         // device and are untrusted.
-        fence(Ordering::Acquire);
         let elem_slot = (self.last_used_idx % self.queue_size) as usize;
         let mut r = device.reader();
         r.skip(4 + 8 * elem_slot);
-        let id: u32 = r.read_val().map_err(|_| BlkError::Register)?;
-        let len: u32 = r.read_val().map_err(|_| BlkError::Register)?;
-        if id != 0 {
-            self.mark_dead();
-            return Err(BlkError::Protocol(
-                "used ring id does not match the request",
-            ));
-        }
-        if len as usize > SECTOR_SIZE + 1 {
-            self.mark_dead();
-            return Err(BlkError::Protocol("used ring length is implausible"));
-        }
-
-        // The status byte is the last byte of the request buffer (spec
-        // 5.2.6.3): zero means success.
-        fence(Ordering::Acquire);
+        let id: u32 = r.read_once().map_err(|_| BlkError::Register)?;
+        let len: u32 = r.read_once().map_err(|_| BlkError::Register)?;
         let mut rr = req.reader();
         rr.skip(HEADER_SIZE + SECTOR_SIZE);
-        let status: u8 = rr.read_val().map_err(|_| BlkError::Register)?;
-        if status != 0 {
-            return Err(BlkError::Protocol("device reported an error status"));
+        let status: u8 = rr.read_once().map_err(|_| BlkError::Register)?;
+        if check_completion(id, len, status).is_err() {
+            self.mark_dead();
+            return Err(BlkError::Protocol("completion did not validate"));
         }
+        // The completion is fully consumed; the ring state advances.
+        self.last_used_idx = expected;
 
         // Copy the sector out of DMA memory.
         let mut rd = req.reader();
@@ -835,12 +951,13 @@ impl VirtioBlk {
         let mut w = VmWriter::from(&mut out[..]);
         let copied = rd.read(&mut w);
         if copied != SECTOR_SIZE {
+            self.mark_dead();
             return Err(BlkError::Protocol("sector read was short"));
         }
-        self.last_used_idx = self.last_used_idx.wrapping_add(1);
         Ok(())
     }
 
+    #[cfg_attr(not(ktest), allow(dead_code))]
     fn mark_dead(&mut self) {
         // Reset with a bounded poll; only free DMA memory when the reset was
         // confirmed, otherwise forget it so it stays allocated.
@@ -861,15 +978,30 @@ impl VirtioBlk {
 
 // OSTD never recycles acquired MMIO ranges, and a block device belongs to
 // the kernel as a whole, so the driver is opened once and kept for the
-// lifetime of the kernel.
+// lifetime of the kernel. A failed open consumes MMIO ranges too, so the
+// first failure is remembered and never retried.
 static DISK: Mutex<Option<VirtioBlk>> = Mutex::new(None);
+static OPEN_FAILED: Mutex<Option<BlkError>> = Mutex::new(None);
 
 /// Runs `f` with the block device, opening it on first use. A missing or
-/// broken disk surfaces as an error; the caller decides whether to stop.
+/// broken disk surfaces as an error; the caller decides whether to stop. A
+/// failed open is remembered and reported again without retrying, because
+/// the consumed MMIO ranges cannot be reclaimed.
 pub fn with_disk<R>(f: impl FnOnce(&mut VirtioBlk) -> R) -> Result<R, BlkError> {
     let mut guard = DISK.lock();
     if guard.is_none() {
-        *guard = Some(VirtioBlk::open()?);
+        let failed = OPEN_FAILED.lock();
+        if let Some(e) = failed.as_ref() {
+            return Err(e.clone());
+        }
+        drop(failed);
+        match VirtioBlk::open() {
+            Ok(disk) => *guard = Some(disk),
+            Err(e) => {
+                *OPEN_FAILED.lock() = Some(e.clone());
+                return Err(e);
+            }
+        }
     }
     match guard.as_mut() {
         Some(disk) => Ok(f(disk)),
@@ -901,29 +1033,10 @@ impl Drop for VirtioBlk {
 #[cfg(ktest)]
 mod tests {
     use super::*;
-    use ostd::sync::Mutex;
 
     const PATTERN_ZERO: u8 = b'A';
     const PATTERN_ONE: u8 = b'B';
     const PREFILL: u8 = 0xc3;
-
-    // OSTD never recycles acquired MMIO ranges, and a block device belongs
-    // to the kernel as a whole, so the tests share one driver instance.
-    static DISK: Mutex<Option<VirtioBlk>> = Mutex::new(None);
-
-    fn with_disk<R>(f: impl FnOnce(&mut VirtioBlk) -> R) -> R {
-        let mut guard = DISK.lock();
-        if guard.is_none() {
-            match VirtioBlk::open() {
-                Ok(disk) => *guard = Some(disk),
-                Err(e) => panic!("virtio-blk open failed: {:?}", e),
-            }
-        }
-        match guard.as_mut() {
-            Some(disk) => f(disk),
-            None => panic!("virtio-blk disk missing"),
-        }
-    }
 
     fn expect_pattern(disk: &mut VirtioBlk, sector: u64, pattern: u8) {
         let mut buf = [PREFILL; SECTOR_SIZE];
@@ -945,7 +1058,8 @@ mod tests {
         with_disk(|disk| {
             expect_pattern(disk, 0, PATTERN_ZERO);
             expect_pattern(disk, 1, PATTERN_ONE);
-        });
+        })
+        .unwrap_or_else(|e| panic!("virtio-blk open failed: {:?}", e));
     }
 
     #[ktest]
@@ -958,7 +1072,8 @@ mod tests {
                 Err(e) => panic!("expected OutOfRange, got {:?}", e),
                 Ok(()) => panic!("out-of-range sector read succeeded"),
             }
-        });
+        })
+        .unwrap_or_else(|e| panic!("virtio-blk open failed: {:?}", e));
     }
 
     #[ktest]
@@ -974,6 +1089,65 @@ mod tests {
                 };
                 expect_pattern(disk, sector, pattern);
             }
-        });
+        })
+        .unwrap_or_else(|e| panic!("virtio-blk open failed: {:?}", e));
+    }
+
+    // The completion rules are pure logic and are tested directly.
+
+    #[ktest]
+    fn completion_accepts_a_valid_read() {
+        assert!(check_completion(0, COMPLETION_LEN, 0).is_ok());
+    }
+
+    #[ktest]
+    fn completion_rejects_bad_status() {
+        assert!(check_completion(0, COMPLETION_LEN, 1).is_err());
+        assert!(check_completion(0, COMPLETION_LEN, STATUS_UNSET).is_err());
+    }
+
+    #[ktest]
+    fn completion_rejects_short_length() {
+        assert!(check_completion(0, 0, 0).is_err());
+        assert!(check_completion(0, SECTOR_SIZE as u32, 0).is_err());
+        assert!(check_completion(0, COMPLETION_LEN + 1, 0).is_err());
+    }
+
+    #[ktest]
+    fn completion_rejects_wrong_id() {
+        assert!(check_completion(1, COMPLETION_LEN, 0).is_err());
+        assert!(check_completion(u32::MAX, COMPLETION_LEN, 0).is_err());
+    }
+
+    #[ktest]
+    fn used_index_requires_exact_advance() {
+        assert!(check_used_index(1, 1).is_ok());
+        assert!(check_used_index(0xffff, 0xffff).is_ok());
+        // A jump of two means a lost completion.
+        assert!(check_used_index(2, 0).is_err());
+        // A stale or repeated index means nothing new arrived.
+        assert!(check_used_index(0, 1).is_err());
+    }
+
+    #[ktest]
+    fn capability_validation_rejects_bad_input() {
+        // A well formed capability passes.
+        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_ok());
+        // Unaligned pointer.
+        assert!(validate_capability(0x42, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
+        // Inside the standard header.
+        assert!(validate_capability(0x20, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
+        // Extends past config space.
+        assert!(validate_capability(0xf8, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
+        // Length too small for the structure.
+        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 8, 4, 0, 0x1000).is_err());
+        // Notify capability needs the multiplier bytes.
+        assert!(validate_capability(0x40, VIRTIO_CAP_NOTIFY_CFG, 16, 4, 0, 0x1000).is_err());
+        assert!(validate_capability(0x40, VIRTIO_CAP_NOTIFY_CFG, 20, 4, 0, 0x1000).is_ok());
+        // BAR index past the six PCI BARs.
+        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 6, 0, 0x1000).is_err());
+        // The largest u32 extent still fits a u64, so only the mapping step
+        // can overflow when it adds the BAR base.
+        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 4, u32::MAX, 4).is_ok());
     }
 }
