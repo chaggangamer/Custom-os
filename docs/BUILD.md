@@ -36,6 +36,18 @@ rustup default nightly-2026-07-21
 
 Work that does not need the kernel toolchain can still use stable explicitly, for example `cargo +stable build`.
 
+## Dependency versions
+
+`cargo osdk build` and `cargo osdk test` build a generated workspace under
+`kernel/target/osdk/` that carries no lockfile, so they resolve the newest
+compatible version of every transitive dependency at build time. `cargo osdk
+clippy`, `cargo audit`, and `cargo deny` read `kernel/Cargo.lock`. The two
+graphs can therefore drift when an upstream crate publishes a new compatible
+version between commits. Dependencies whose build version must match the
+audited one are pinned exactly in `kernel/Cargo.toml` (currently `unwinding`
+and `zerocopy`); bump such a pin deliberately and re-run audit and deny with
+it.
+
 ## 4. One-time local firmware setup
 
 The kernel boots through UEFI. QEMU needs the OVMF firmware code (read-only, from the system package) and a writable NVRAM copy per checkout:
