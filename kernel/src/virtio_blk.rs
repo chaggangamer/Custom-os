@@ -98,6 +98,9 @@ const COMPLETION_LEN: u32 = (SECTOR_SIZE + 1) as u32;
 // Prefill value for the status byte so a device that never writes it cannot
 // leave a zero (success) behind from an earlier request.
 const STATUS_UNSET: u8 = 0xff;
+// The device writes its status byte after the data area of the request
+// buffer; both the preparation and the completion check use this offset.
+const REQ_STATUS_OFFSET: usize = HEADER_SIZE + SECTOR_SIZE;
 
 /// Errors from scanning the PCI bus.
 #[cfg_attr(not(ktest), allow(dead_code))]
@@ -338,22 +341,29 @@ impl PciAccess {
                     .ok_or(BlkError::CapabilityWalk("bar overflows"))?;
                 let bar = self.read_word(bar_word_off) as u8;
                 validate_capability(ptr, cfg_type, cap_len, bar, offset, length)?;
+                // The multiplier exists only on notify capabilities; other
+                // types never read past their own 16 bytes (spec 4.1.4.1).
+                let multiplier = if cfg_type == VIRTIO_CAP_NOTIFY_CFG {
+                    self.read_word(
+                        ptr.checked_add(16)
+                            .ok_or(BlkError::CapabilityWalk("multiplier overflows"))?,
+                    )
+                } else {
+                    0
+                };
                 let cap = VirtioCap {
                     bar,
                     offset,
                     length,
-                    // The multiplier only exists on notify capabilities; the
-                    // read below may cross into other config space when the
-                    // capability is shorter, and is ignored there.
-                    multiplier: self.read_word(
-                        ptr.checked_add(16)
-                            .ok_or(BlkError::CapabilityWalk("multiplier overflows"))?,
-                    ),
+                    multiplier,
                 };
+                // Reserved cfg_type values are skipped, and when a device
+                // offers several structures of one type the first in the
+                // list wins (spec 4.1.4).
                 match cfg_type {
-                    VIRTIO_CAP_COMMON_CFG => caps.common = Some(cap),
-                    VIRTIO_CAP_NOTIFY_CFG => caps.notify = Some(cap),
-                    VIRTIO_CAP_DEVICE_CFG => caps.device = Some(cap),
+                    VIRTIO_CAP_COMMON_CFG if caps.common.is_none() => caps.common = Some(cap),
+                    VIRTIO_CAP_NOTIFY_CFG if caps.notify.is_none() => caps.notify = Some(cap),
+                    VIRTIO_CAP_DEVICE_CFG if caps.device.is_none() => caps.device = Some(cap),
                     _ => {}
                 }
             }
@@ -812,6 +822,31 @@ impl VirtioBlk {
         Ok(())
     }
 
+    /// Fills the request buffer: header, zeroed data area, and the status
+    /// byte marked unset at REQ_STATUS_OFFSET so a stale device response or
+    /// leftover sector data cannot look like a fresh result.
+    fn fill_request_buffer(dma: &DmaCoherent, sector: u64) -> Result<(), BlkError> {
+        // Fill the request header (spec 5.2.6.1): type IN, reserved, sector.
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..4].copy_from_slice(&REQ_TYPE_IN.to_le_bytes());
+        header[8..16].copy_from_slice(&sector.to_le_bytes());
+        let mut w = dma.writer();
+        let copied = w.write(&mut VmReader::from(&header[..]));
+        if copied != HEADER_SIZE {
+            return Err(BlkError::Protocol("request header write was short"));
+        }
+        // Clear the data area so a device that writes nothing cannot return
+        // the previous sector's contents as this request's data.
+        let cleared = w.fill_zeros(SECTOR_SIZE);
+        if cleared != SECTOR_SIZE {
+            return Err(BlkError::Protocol("data area clear was short"));
+        }
+        // The cursor is now at REQ_STATUS_OFFSET; mark the status unset.
+        w.write_once::<u8>(&STATUS_UNSET)
+            .map_err(|_| BlkError::Register)?;
+        Ok(())
+    }
+
     /// Reads one 512-byte sector into `out`. Exactly one request is in
     /// flight; the reused descriptor triple 0,1,2 carries header, data and
     /// status. Any failure after the notification marks the driver dead, so
@@ -829,24 +864,7 @@ impl VirtioBlk {
             return Err(BlkError::OutOfRange);
         }
         let req = Self::dma_ref(&self.req_buffer)?;
-
-        // Fill the request header (spec 5.2.6.1): type IN, reserved, sector.
-        let mut header = [0u8; HEADER_SIZE];
-        header[0..4].copy_from_slice(&REQ_TYPE_IN.to_le_bytes());
-        header[8..16].copy_from_slice(&sector.to_le_bytes());
-        {
-            let mut w = req.writer();
-            let copied = w.write(&mut VmReader::from(&header[..]));
-            if copied != HEADER_SIZE {
-                self.mark_dead();
-                return Err(BlkError::Protocol("request header write was short"));
-            }
-            // Mark the status byte unset so a stale device response cannot
-            // look like a success left over from an earlier request.
-            w.skip(1);
-            w.write_once::<u8>(&STATUS_UNSET)
-                .map_err(|_| BlkError::Register)?;
-        }
+        Self::fill_request_buffer(req, sector)?;
 
         // Chain: header (device reads), data (device writes), status
         // (device writes).
@@ -867,9 +885,7 @@ impl VirtioBlk {
             0,
         )?;
 
-        // Put the chain head in the available ring, publish the new index
-        // with a single store behind a release fence, then notify (spec
-        // 2.7.13.2, 2.7.13.4).
+        // Put the chain head in the available ring.
         let driver = Self::dma_ref(&self.driver_area)?;
         let slot = (self.avail_idx % self.queue_size) as usize;
         let ring_off = self.desc_bytes + 4 + 2 * slot;
@@ -879,72 +895,29 @@ impl VirtioBlk {
             w.write_once::<u16>(&0).map_err(|_| BlkError::Register)?;
         }
         fence(Ordering::Release);
-        let new_avail_idx = self.avail_idx.wrapping_add(1);
-        {
-            let mut w = driver.writer();
-            w.skip(self.desc_bytes + 2);
-            w.write_once::<u16>(&new_avail_idx)
-                .map_err(|_| BlkError::Register)?;
+
+        // Before publishing, the used ring must already be in step with our
+        // own bookkeeping. Anything else means we lost a completion.
+        if self.used_index_in_sync().is_err() {
+            self.mark_dead();
+            return Err(BlkError::Protocol(
+                "used ring is out of step before publish",
+            ));
         }
-        fence(Ordering::Release);
-        self.notify
-            .write_once::<u16>(self.notify_queue_offset, &0)
-            .map_err(|_| BlkError::Register)?;
-        self.avail_idx = new_avail_idx;
 
-        // From here on every failure marks the driver dead: the request is
-        // in flight and must not leave a reusable half-state behind.
-
-        // Poll the used ring with an acquire fence; the device writes used
-        // entries after it is done with our buffers (spec 2.7.13).
-        let device = Self::dma_ref(&self.device_area)?;
-        let d = deadline();
-        let mut yields = 0usize;
-        loop {
-            fence(Ordering::Acquire);
-            let mut r = device.reader();
-            r.skip(2);
-            let idx: u16 = r.read_once().map_err(|_| BlkError::Register)?;
-            if idx != self.last_used_idx {
-                break;
-            }
-            if poll_expired(&d, yields) {
-                self.mark_dead();
-                return Err(BlkError::Timeout("used ring never advanced"));
-            }
-            yields += 1;
-            Task::yield_now();
-        }
-        fence(Ordering::Acquire);
-
-        // The index must have advanced by exactly one.
+        // Publish the new available index, notify, and wait for the
+        // completion. Every failure from here on goes through one place
+        // that marks the driver dead, because a request is in flight.
         let expected = self.last_used_idx.wrapping_add(1);
-        let mut r = device.reader();
-        r.skip(2);
-        let seen: u16 = r.read_once().map_err(|_| BlkError::Register)?;
-        if check_used_index(seen, expected).is_err() {
+        if let Err(e) = self.publish_and_wait(driver, req, expected) {
             self.mark_dead();
-            return Err(BlkError::Protocol("used ring index jumped unexpectedly"));
+            return Err(e);
         }
-
-        // Read and validate the used element; id and length come from the
-        // device and are untrusted.
-        let elem_slot = (self.last_used_idx % self.queue_size) as usize;
-        let mut r = device.reader();
-        r.skip(4 + 8 * elem_slot);
-        let id: u32 = r.read_once().map_err(|_| BlkError::Register)?;
-        let len: u32 = r.read_once().map_err(|_| BlkError::Register)?;
-        let mut rr = req.reader();
-        rr.skip(HEADER_SIZE + SECTOR_SIZE);
-        let status: u8 = rr.read_once().map_err(|_| BlkError::Register)?;
-        if check_completion(id, len, status).is_err() {
-            self.mark_dead();
-            return Err(BlkError::Protocol("completion did not validate"));
-        }
-        // The completion is fully consumed; the ring state advances.
+        self.avail_idx = self.avail_idx.wrapping_add(1);
         self.last_used_idx = expected;
 
-        // Copy the sector out of DMA memory.
+        // Copy the sector out of DMA memory. The completion was already
+        // checked, but a short copy still means the device lied.
         let mut rd = req.reader();
         rd.skip(HEADER_SIZE);
         rd.limit(SECTOR_SIZE);
@@ -955,6 +928,77 @@ impl VirtioBlk {
             return Err(BlkError::Protocol("sector read was short"));
         }
         Ok(())
+    }
+
+    /// Reads used.idx from the device area without touching anything else.
+    fn used_index(device: &DmaCoherent) -> Result<u16, BlkError> {
+        fence(Ordering::Acquire);
+        let mut r = device.reader();
+        r.skip(2);
+        r.read_once().map_err(|_| BlkError::Register)
+    }
+
+    /// The used ring must already equal our own index before a request is
+    /// published; otherwise we are out of step with the device.
+    fn used_index_in_sync(&self) -> Result<(), BlkError> {
+        let device = Self::dma_ref(&self.device_area)?;
+        let seen = Self::used_index(device)?;
+        if seen != self.last_used_idx {
+            return Err(BlkError::Protocol("used ring index is not in sync"));
+        }
+        Ok(())
+    }
+
+    /// Publishes the available index, notifies the device, then waits for
+    /// exactly the completion of this request. Any protocol or timeout
+    /// problem returns an error; the caller marks the driver dead.
+    fn publish_and_wait(
+        &self,
+        driver: &DmaCoherent,
+        req: &DmaCoherent,
+        expected: u16,
+    ) -> Result<(), BlkError> {
+        {
+            let mut w = driver.writer();
+            w.skip(self.desc_bytes + 2);
+            w.write_once::<u16>(&expected)
+                .map_err(|_| BlkError::Register)?;
+        }
+        fence(Ordering::Release);
+        self.notify
+            .write_once::<u16>(self.notify_queue_offset, &0)
+            .map_err(|_| BlkError::Register)?;
+
+        // Poll the used ring; the device writes used entries after it is
+        // done with our buffers (spec 2.7.13).
+        let device = Self::dma_ref(&self.device_area)?;
+        let d = deadline();
+        let mut yields = 0usize;
+        loop {
+            let seen = Self::used_index(device)?;
+            if seen != self.last_used_idx {
+                check_used_index(seen, expected)?;
+                break;
+            }
+            if poll_expired(&d, yields) {
+                return Err(BlkError::Timeout("used ring never advanced"));
+            }
+            yields += 1;
+            Task::yield_now();
+        }
+        fence(Ordering::Acquire);
+
+        // Read and validate the used element; id and length come from the
+        // device and are untrusted.
+        let elem_slot = (self.last_used_idx % self.queue_size) as usize;
+        let mut r = device.reader();
+        r.skip(4 + 8 * elem_slot);
+        let id: u32 = r.read_once().map_err(|_| BlkError::Register)?;
+        let len: u32 = r.read_once().map_err(|_| BlkError::Register)?;
+        let mut rr = req.reader();
+        rr.skip(REQ_STATUS_OFFSET);
+        let status: u8 = rr.read_once().map_err(|_| BlkError::Register)?;
+        check_completion(id, len, status)
     }
 
     #[cfg_attr(not(ktest), allow(dead_code))]
@@ -1127,6 +1171,35 @@ mod tests {
         assert!(check_used_index(2, 0).is_err());
         // A stale or repeated index means nothing new arrived.
         assert!(check_used_index(0, 1).is_err());
+    }
+
+    #[ktest]
+    fn request_preparation_marks_status_byte() {
+        let dma = match DmaCoherent::alloc(1, true) {
+            Ok(d) => d,
+            Err(e) => panic!("dma alloc failed: {:?}", e),
+        };
+        // Start from a cleared status byte, as after a prior request.
+        {
+            let mut w = dma.writer();
+            w.skip(REQ_STATUS_OFFSET);
+            if w.write_once::<u8>(&0).is_err() {
+                panic!("failed to clear the status byte");
+            }
+        }
+        if let Err(e) = VirtioBlk::fill_request_buffer(&dma, 7) {
+            panic!("fill_request_buffer failed: {:?}", e);
+        }
+        let mut r = dma.reader();
+        r.skip(REQ_STATUS_OFFSET);
+        match r.read_once::<u8>() {
+            Ok(STATUS_UNSET) => {}
+            Ok(other) => panic!(
+                "status byte is {:#04x}, expected {:#04x}",
+                other, STATUS_UNSET
+            ),
+            Err(e) => panic!("status byte read failed: {:?}", e),
+        }
     }
 
     #[ktest]

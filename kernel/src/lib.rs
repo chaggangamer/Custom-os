@@ -135,9 +135,14 @@ mod tests {
 
     #[ktest]
     fn pci_finds_virtio_block_device() {
-        match find_virtio_block() {
-            Ok((_, _, _, device_id)) => assert_eq!(device_id, 0x1042),
-            Err(error) => panic!("virtio block PCI device not found: {:?}", error),
+        // Search through the driver's shared path so this test does not
+        // re-acquire the PCI config ports that an open disk already holds
+        // (OSTD does not hand them out twice). This keeps the result
+        // independent of test order.
+        match virtio_blk::with_disk(|disk| Ok::<u64, virtio_blk::BlkError>(disk.capacity())) {
+            Ok(Ok(capacity)) => assert!(capacity > 0),
+            Ok(Err(e)) => panic!("virtio-blk device found but failed: {:?}", e),
+            Err(e) => panic!("virtio block PCI device not found: {:?}", e),
         }
     }
 
