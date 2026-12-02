@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[ktest]
-    fn pci_finds_virtio_block_device() {
+    fn virtio_block_device_is_discoverable() {
         // Search through the driver's shared path so this test does not
         // re-acquire the PCI config ports that an open disk already holds
         // (OSTD does not hand them out twice). This keeps the result

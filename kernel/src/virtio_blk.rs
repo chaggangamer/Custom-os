@@ -209,6 +209,15 @@ fn validate_capability(
     Ok(())
 }
 
+/// True for the three capability types this driver consumes. Reserved
+/// values (spec 4.1.4) and known but unused structures are ignored.
+fn is_cap_type_used(cfg_type: u8) -> bool {
+    matches!(
+        cfg_type,
+        VIRTIO_CAP_COMMON_CFG | VIRTIO_CAP_NOTIFY_CFG | VIRTIO_CAP_DEVICE_CFG
+    )
+}
+
 /// Holds the two PCI configuration ports for one device so config space can
 /// be read and written without reacquiring them.
 struct PciAccess {
@@ -340,7 +349,15 @@ impl PciAccess {
                     .checked_add(4)
                     .ok_or(BlkError::CapabilityWalk("bar overflows"))?;
                 let bar = self.read_word(bar_word_off) as u8;
-                validate_capability(ptr, cfg_type, cap_len, bar, offset, length)?;
+                // Spec 4.1.4: reserved cfg_type values are ignored, and a
+                // structure this driver cannot use is skipped rather than
+                // fatal. Only a missing required structure fails the open.
+                if !is_cap_type_used(cfg_type)
+                    || validate_capability(ptr, cfg_type, cap_len, bar, offset, length).is_err()
+                {
+                    ptr = ((base >> 8) & 0xff) as u8;
+                    continue;
+                }
                 // The multiplier exists only on notify capabilities; other
                 // types never read past their own 16 bytes (spec 4.1.4.1).
                 let multiplier = if cfg_type == VIRTIO_CAP_NOTIFY_CFG {
@@ -908,13 +925,14 @@ impl VirtioBlk {
         // Publish the new available index, notify, and wait for the
         // completion. Every failure from here on goes through one place
         // that marks the driver dead, because a request is in flight.
-        let expected = self.last_used_idx.wrapping_add(1);
-        if let Err(e) = self.publish_and_wait(driver, req, expected) {
+        let next_avail = self.avail_idx.wrapping_add(1);
+        let expected_used = self.last_used_idx.wrapping_add(1);
+        if let Err(e) = self.publish_and_wait(driver, req, next_avail, expected_used) {
             self.mark_dead();
             return Err(e);
         }
-        self.avail_idx = self.avail_idx.wrapping_add(1);
-        self.last_used_idx = expected;
+        self.avail_idx = next_avail;
+        self.last_used_idx = expected_used;
 
         // Copy the sector out of DMA memory. The completion was already
         // checked, but a short copy still means the device lied.
@@ -950,18 +968,21 @@ impl VirtioBlk {
     }
 
     /// Publishes the available index, notifies the device, then waits for
-    /// exactly the completion of this request. Any protocol or timeout
-    /// problem returns an error; the caller marks the driver dead.
+    /// exactly the completion of this request. `next_avail` comes from our
+    /// own available counter and `expected_used` from the used counter; the
+    /// two never share a value. Any protocol or timeout problem returns an
+    /// error; the caller marks the driver dead.
     fn publish_and_wait(
         &self,
         driver: &DmaCoherent,
         req: &DmaCoherent,
-        expected: u16,
+        next_avail: u16,
+        expected_used: u16,
     ) -> Result<(), BlkError> {
         {
             let mut w = driver.writer();
             w.skip(self.desc_bytes + 2);
-            w.write_once::<u16>(&expected)
+            w.write_once::<u16>(&next_avail)
                 .map_err(|_| BlkError::Register)?;
         }
         fence(Ordering::Release);
@@ -977,7 +998,7 @@ impl VirtioBlk {
         loop {
             let seen = Self::used_index(device)?;
             if seen != self.last_used_idx {
-                check_used_index(seen, expected)?;
+                check_used_index(seen, expected_used)?;
                 break;
             }
             if poll_expired(&d, yields) {
@@ -1056,8 +1077,9 @@ pub fn with_disk<R>(f: impl FnOnce(&mut VirtioBlk) -> R) -> Result<R, BlkError> 
 impl Drop for VirtioBlk {
     fn drop(&mut self) {
         if self.dead {
-            // DMA memory was already freed or deliberately leaked in
-            // mark_dead; nothing else to do.
+            // mark_dead already reset the device and then either freed the
+            // DMA areas (confirmed reset) or deliberately leaked them
+            // (unconfirmed reset). Either way they are gone from here.
             return;
         }
         if !Self::reset_and_confirm(&self.common) {
@@ -1200,6 +1222,17 @@ mod tests {
             ),
             Err(e) => panic!("status byte read failed: {:?}", e),
         }
+    }
+
+    #[ktest]
+    fn reserved_capability_types_are_ignored() {
+        assert!(!is_cap_type_used(0));
+        assert!(!is_cap_type_used(6));
+        assert!(!is_cap_type_used(7));
+        assert!(!is_cap_type_used(10));
+        assert!(is_cap_type_used(VIRTIO_CAP_COMMON_CFG));
+        assert!(is_cap_type_used(VIRTIO_CAP_NOTIFY_CFG));
+        assert!(is_cap_type_used(VIRTIO_CAP_DEVICE_CFG));
     }
 
     #[ktest]

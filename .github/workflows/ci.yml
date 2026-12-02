@@ -10,7 +10,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install system packages
         run: |
@@ -25,6 +25,7 @@ jobs:
           . "$HOME/.cargo/env"
           rustup component add rust-src rustc-dev llvm-tools-preview rustfmt clippy
           cargo install cargo-osdk@0.19.0 cargo-binutils --locked
+          cargo install cargo-audit cargo-deny --locked
 
       - name: Set up OVMF NVRAM copy
         run: |
@@ -40,9 +41,7 @@ jobs:
 
       - name: Audit build lockfile
         working-directory: kernel
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit --file target/osdk/kernel-run-base/Cargo.lock
+        run: cargo audit --file target/osdk/kernel-run-base/Cargo.lock
 
       - name: Kernel unit tests
         working-directory: kernel
@@ -50,9 +49,7 @@ jobs:
 
       - name: Audit test lockfile
         working-directory: kernel
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit --file target/osdk/kernel-test-base/Cargo.lock
+        run: cargo audit --file target/osdk/kernel-test-base/Cargo.lock
 
       - name: Format check
         working-directory: kernel
@@ -64,12 +61,8 @@ jobs:
 
       - name: Audit dependencies
         working-directory: kernel
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+        run: cargo audit
 
       - name: Deny check
         working-directory: kernel
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check
+        run: cargo deny check
