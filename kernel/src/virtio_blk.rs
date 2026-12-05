@@ -106,9 +106,22 @@ const COMPLETION_LEN: u32 = (SECTOR_SIZE + 1) as u32;
 // Prefill value for the status byte so a device that never writes it cannot
 // leave a zero (success) behind from an earlier request.
 const STATUS_UNSET: u8 = 0xff;
-// The device writes its status byte after the data area of the request
-// buffer; both the preparation and the completion check use this offset.
+// Where the device writes the status byte of a request that carries data:
+// after the data area of the request buffer.
 const REQ_STATUS_OFFSET: usize = HEADER_SIZE + SECTOR_SIZE;
+
+/// Offset of the status byte in the request buffer. A flush carries no
+/// data, so its status byte follows the header directly (spec 5.2.6.1).
+/// Preparing the request, pointing the descriptors at it and checking the
+/// completion all take the offset from this one function.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn status_offset(which: u32) -> usize {
+    if which == REQ_TYPE_FLUSH {
+        HEADER_SIZE
+    } else {
+        REQ_STATUS_OFFSET
+    }
+}
 
 /// How many bytes the device reports for a completed request of this type:
 /// the sector and the status byte for a read, the status byte alone for a
@@ -130,18 +143,24 @@ pub enum PciError {
     NoVirtioBlockDevice,
 }
 
-/// Errors from opening or using the block device. The payloads exist for
-/// diagnostics and are read when the error is printed, which the dead-code
-/// lint does not count; some variants are only produced on test paths.
-#[allow(dead_code)]
+/// Errors from opening or using the block device. A payload carries the
+/// detail shown when the error is printed and nothing else reads it, which
+/// the dead-code lint reports; each payload expects that lint so the
+/// allowance cannot outlive its use. No variant needs one: the variants only
+/// tests construct are built in functions that carry their own allowance.
 #[derive(Debug, Clone)]
 pub enum BlkError {
+    #[expect(dead_code)]
     Pci(PciError),
+    #[expect(dead_code)]
     CapabilityWalk(&'static str),
+    #[expect(dead_code)]
     Bar(&'static str),
     Map,
     Register,
+    #[expect(dead_code)]
     Timeout(&'static str),
+    #[expect(dead_code)]
     Protocol(&'static str),
     OutOfRange,
     ReadOnly,
@@ -919,8 +938,9 @@ impl VirtioBlk {
     }
 
     /// Fills the request buffer: header, data area, and the status byte
-    /// marked unset at REQ_STATUS_OFFSET so a stale device response or
-    /// leftover data cannot look like a fresh result.
+    /// marked unset at the offset `status_offset` gives for this request
+    /// type, so a stale device response or leftover data cannot look like a
+    /// fresh result.
     ///
     /// `payload` is written into the data area. Without one, the area is
     /// zeroed for requests that carry data and left alone for a flush, which
@@ -957,7 +977,10 @@ impl VirtioBlk {
             }
             None => {}
         }
-        // The cursor is now at REQ_STATUS_OFFSET; mark the status unset.
+        // Mark the status byte unset, at the same offset the completion is
+        // read from later.
+        let mut w = dma.writer();
+        w.skip(status_offset(req_type));
         w.write_once::<u8>(&STATUS_UNSET)
             .map_err(|_| BlkError::Register)?;
         Ok(())
@@ -994,10 +1017,11 @@ impl VirtioBlk {
         // read, read by it for a write), status (device writes). A flush
         // carries no data area at all (spec 5.2.6.1).
         let req_base = u64::try_from(req.paddr()).unwrap_or(u64::MAX);
+        let status_addr = req_base + status_offset(which) as u64;
         if which == REQ_TYPE_FLUSH {
             // Header plus status only; a flush carries no data area.
             self.write_desc(0, req_base, HEADER_SIZE as u32, DESC_FLAG_NEXT, 1)?;
-            self.write_desc(1, req_base + HEADER_SIZE as u64, 1, DESC_FLAG_WRITE, 0)?;
+            self.write_desc(1, status_addr, 1, DESC_FLAG_WRITE, 0)?;
         } else {
             self.write_desc(0, req_base, HEADER_SIZE as u32, DESC_FLAG_NEXT, 1)?;
             let data_flags = if which == REQ_TYPE_IN {
@@ -1012,13 +1036,7 @@ impl VirtioBlk {
                 data_flags,
                 2,
             )?;
-            self.write_desc(
-                2,
-                req_base + (HEADER_SIZE + SECTOR_SIZE) as u64,
-                1,
-                DESC_FLAG_WRITE,
-                0,
-            )?;
+            self.write_desc(2, status_addr, 1, DESC_FLAG_WRITE, 0)?;
         }
 
         // Put the chain head in the available ring.
@@ -1046,18 +1064,7 @@ impl VirtioBlk {
         // that marks the driver dead, because a request is in flight.
         let next_avail = self.avail_idx.wrapping_add(1);
         let expected_used = self.last_used_idx.wrapping_add(1);
-        if let Err(e) = self.publish_and_wait(
-            driver,
-            req,
-            next_avail,
-            expected_used,
-            which,
-            if which == REQ_TYPE_FLUSH {
-                HEADER_SIZE
-            } else {
-                REQ_STATUS_OFFSET
-            },
-        ) {
+        if let Err(e) = self.publish_and_wait(driver, req, next_avail, expected_used, which) {
             self.mark_dead();
             return Err(e);
         }
@@ -1155,7 +1162,6 @@ impl VirtioBlk {
         next_avail: u16,
         expected_used: u16,
         which: u32,
-        status_off: usize,
     ) -> Result<(), BlkError> {
         {
             let mut w = driver.writer();
@@ -1195,7 +1201,7 @@ impl VirtioBlk {
         let id: u32 = r.read_once().map_err(|_| BlkError::Register)?;
         let len: u32 = r.read_once().map_err(|_| BlkError::Register)?;
         let mut rr = req.reader();
-        rr.skip(status_off);
+        rr.skip(status_offset(which));
         let status: u8 = rr.read_once().map_err(|_| BlkError::Register)?;
         // The used length counts the bytes the device wrote into the buffers.
         check_completion_with_len(id, len, status, expected_used_len(which))
@@ -1581,6 +1587,39 @@ mod tests {
                 other, STATUS_UNSET
             ),
             Err(e) => panic!("status byte read failed: {:?}", e),
+        }
+    }
+
+    #[ktest]
+    fn flush_preparation_marks_its_status_byte() {
+        let dma = match DmaCoherent::alloc(1, true) {
+            Ok(d) => d,
+            Err(e) => panic!("dma alloc failed: {:?}", e),
+        };
+        // Clear both places a status byte could sit, as after earlier
+        // requests.
+        for offset in [HEADER_SIZE, REQ_STATUS_OFFSET] {
+            let mut w = dma.writer();
+            w.skip(offset);
+            if w.write_once::<u8>(&0).is_err() {
+                panic!("failed to clear the byte at offset {}", offset);
+            }
+        }
+        if let Err(e) = VirtioBlk::fill_request_buffer(&dma, REQ_TYPE_FLUSH, 0, None) {
+            panic!("fill_request_buffer failed: {:?}", e);
+        }
+        // A flush carries no data (spec 5.2.6.1), so its status byte sits
+        // right after the 16-byte header. This offset is the spec's, not the
+        // driver's, so a wrong offset function cannot hide here.
+        let mut r = dma.reader();
+        r.skip(HEADER_SIZE);
+        match r.read_once::<u8>() {
+            Ok(STATUS_UNSET) => {}
+            Ok(other) => panic!(
+                "flush status byte is {:#04x}, expected {:#04x}",
+                other, STATUS_UNSET
+            ),
+            Err(e) => panic!("flush status byte read failed: {:?}", e),
         }
     }
 
