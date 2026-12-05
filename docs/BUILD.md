@@ -67,21 +67,31 @@ cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 
 ## 5. Build and run
 
-Running and testing the kernel reads a disposable test disk; run the script
+Running and testing the kernel uses a disposable test disk; run the script
 from the repository root before each test session to get a freshly zeroed
-disk with fixed test patterns in sectors 0 and 1:
+disk with fixed test patterns in sectors 0 and 1. The kernel itself only
+reads the disk, but the test suite writes into a few sectors of the image,
+so it must stay a disposable file:
 
     ./scripts/create-test-disk.sh
+
+After the tests, this checks that the written pattern reached the image file
+and that sectors 0 and 1 are untouched. It fails on a disk the tests have not
+written to:
+
+    ./scripts/check-test-disk.sh
 
 ```
 cd kernel
 cargo osdk run
 ```
 
-QEMU starts with a serial console. Expected output:
+QEMU starts with a serial console. Expected output, with task progress lines
+in between:
 
 ```
 Hello world from guest kernel!
+virtio-blk disk ready, 32768 sectors
 ```
 
 The kernel exits QEMU cleanly by itself after printing.

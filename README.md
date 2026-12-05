@@ -6,21 +6,23 @@ The kernel is built on the [OSTD](https://github.com/asterinas/asterinas) framew
 
 ## Status
 
-The kernel boots in QEMU, allocates heap and physical memory, runs tasks under a scheduler, and counts periodic timer interrupts. Drivers, a filesystem, and a desktop follow.
+The kernel boots in QEMU, allocates heap and physical memory, runs tasks under a scheduler, and counts periodic timer interrupts. A virtio block driver reads and writes single sectors of a test disk: the kernel itself only reports the disk size at boot, and the tests do the reading and writing. A keyboard driver, networking, a filesystem, and a desktop are still to come.
 
 ## Quick start
 
 The full setup (Ubuntu 24.04 or WSL2, the pinned Rust nightly, one OVMF step) is in [docs/BUILD.md](docs/BUILD.md). The short version, from the repository root:
 
 ```
+./scripts/create-test-disk.sh
 cd kernel
 cargo osdk run
 ```
 
-Expected output:
+Expected output, with task progress lines in between:
 
 ```
 Hello world from guest kernel!
+virtio-blk disk ready, 32768 sectors
 ```
 
 ## Layout

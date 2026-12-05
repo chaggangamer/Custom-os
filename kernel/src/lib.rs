@@ -120,7 +120,6 @@ fn kernel_main() {
 #[cfg(ktest)]
 mod tests {
     use super::*;
-    use crate::virtio_blk::find_virtio_block;
     use alloc::sync::Arc;
 
     #[ktest]

@@ -1,13 +1,14 @@
-//! A minimal read-only virtio block driver built on OSTD public safe APIs.
+//! A minimal virtio block driver built on OSTD public safe APIs.
 //!
 //! PCI configuration space is read through OSTD IoPort, device registers
 //! through OSTD IoMem, and every DMA buffer lives in DmaCoherent. The driver
 //! follows VirtIO 1.2 CSD01 (sections cited inline) and treats every value
 //! that comes from the device as untrusted.
 //!
-//! The kernel currently only probes the disk at boot; the read path is
-//! exercised by the ktest suite, so parts of this module are intentionally
-//! unused outside tests.
+//! Each request moves one 512-byte sector, in or out, or asks the device to
+//! flush its cache. The kernel only probes the disk at boot and never writes;
+//! writes and flushes happen in the ktest suite alone, so parts of this
+//! module are intentionally unused outside tests.
 
 use core::sync::atomic::{Ordering, fence};
 
@@ -67,6 +68,9 @@ const STATUS_FEATURES_OK: u8 = 8;
 // VIRTIO_F_VERSION_1 is feature bit 32 (spec section 6), seen as bit 0 of
 // the selected upper feature word.
 const FEATURE_VERSION_1: u32 = 1;
+// Block-device feature bits in the low word (spec 5.2.3).
+const FEATURE_BLK_RO: u32 = 1 << 5;
+const FEATURE_BLK_FLUSH: u32 = 1 << 9;
 
 // Split ring descriptor flags (spec 2.7).
 const DESC_FLAG_NEXT: u16 = 1;
@@ -92,6 +96,10 @@ const CONFIG_GENERATION_RETRIES: usize = 8;
 #[cfg_attr(not(ktest), allow(dead_code))]
 // VIRTIO_BLK_T_IN (spec 5.2.6.1): read from the disk.
 const REQ_TYPE_IN: u32 = 0;
+// VIRTIO_BLK_T_OUT (spec 5.2.6.1): write to the disk.
+const REQ_TYPE_OUT: u32 = 1;
+// VIRTIO_BLK_T_FLUSH (spec 5.2.6.1): no data, sector must be zero.
+const REQ_TYPE_FLUSH: u32 = 4;
 // The device writes the status byte after the data; a full successful read
 // therefore writes exactly data plus one status byte.
 const COMPLETION_LEN: u32 = (SECTOR_SIZE + 1) as u32;
@@ -102,6 +110,18 @@ const STATUS_UNSET: u8 = 0xff;
 // buffer; both the preparation and the completion check use this offset.
 const REQ_STATUS_OFFSET: usize = HEADER_SIZE + SECTOR_SIZE;
 
+/// How many bytes the device reports for a completed request of this type:
+/// the sector and the status byte for a read, the status byte alone for a
+/// write or a flush (spec 2.6).
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn expected_used_len(which: u32) -> u32 {
+    if which == REQ_TYPE_IN {
+        COMPLETION_LEN
+    } else {
+        1
+    }
+}
+
 /// Errors from scanning the PCI bus.
 #[cfg_attr(not(ktest), allow(dead_code))]
 #[derive(Debug, Clone)]
@@ -110,8 +130,10 @@ pub enum PciError {
     NoVirtioBlockDevice,
 }
 
-/// Errors from opening or using the block device.
-#[cfg_attr(not(ktest), allow(dead_code))]
+/// Errors from opening or using the block device. The payloads exist for
+/// diagnostics and are read when the error is printed, which the dead-code
+/// lint does not count; some variants are only produced on test paths.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum BlkError {
     Pci(PciError),
@@ -122,6 +144,29 @@ pub enum BlkError {
     Timeout(&'static str),
     Protocol(&'static str),
     OutOfRange,
+    ReadOnly,
+    // A write timed out before its completion arrived. The sector may or may
+    // not hold the new data; the driver never retries such a request.
+    WriteOutcomeUnknown,
+}
+
+/// A write is refused before submission when the device is read-only
+/// (spec 5.2.3, 5.2.6.1).
+fn check_writable(read_only: bool) -> Result<(), BlkError> {
+    if read_only {
+        return Err(BlkError::ReadOnly);
+    }
+    Ok(())
+}
+
+/// A flush is refused unless VIRTIO_BLK_F_FLUSH was negotiated (spec 5.2.5.1).
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn check_flush_supported(supported: bool) -> Result<(), BlkError> {
+    if supported {
+        Ok(())
+    } else {
+        Err(BlkError::Protocol("device does not support flush"))
+    }
 }
 
 fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
@@ -462,6 +507,17 @@ fn set_status(common: &IoMem, status: u8) -> Result<(), BlkError> {
 /// driver submits, the status byte must be zero, and a full successful read
 /// writes exactly data plus the status byte.
 fn check_completion(id: u32, len: u32, status: u8) -> Result<(), BlkError> {
+    check_completion_with_len(id, len, status, COMPLETION_LEN)
+}
+
+/// Extracts the rules a completion must satisfy. Kept pure so the rules
+/// can be tested without hardware.
+fn check_completion_with_len(
+    id: u32,
+    len: u32,
+    status: u8,
+    expected_len: u32,
+) -> Result<(), BlkError> {
     if id != 0 {
         return Err(BlkError::Protocol(
             "used ring id does not match the request",
@@ -470,7 +526,7 @@ fn check_completion(id: u32, len: u32, status: u8) -> Result<(), BlkError> {
     if status != 0 {
         return Err(BlkError::Protocol("device reported an error status"));
     }
-    if len != COMPLETION_LEN {
+    if len != expected_len {
         return Err(BlkError::Protocol("used ring length is unexpected"));
     }
     Ok(())
@@ -486,10 +542,9 @@ fn check_used_index(seen: u16, expected: u16) -> Result<(), BlkError> {
     Ok(())
 }
 
+/// A virtio block device over PCI. One request at a time.
 #[cfg_attr(not(ktest), allow(dead_code))]
-/// A read-only virtio block device over PCI. One request at a time.
 pub struct VirtioBlk {
-    pci: PciAccess,
     common: IoMem,
     notify: IoMem,
     notify_queue_offset: usize,
@@ -503,6 +558,8 @@ pub struct VirtioBlk {
     avail_idx: u16,
     last_used_idx: u16,
     capacity: u64,
+    read_only: bool,
+    flush_supported: bool,
     dead: bool,
 }
 
@@ -599,13 +656,12 @@ impl VirtioBlk {
 
         set_status(&common, STATUS_ACKNOWLEDGE | STATUS_DRIVER)?;
 
-        // Feature negotiation: accept only VIRTIO_F_VERSION_1 (spec 2.2.3,
-        // section 6). A device that does not offer it is legacy and out of
-        // scope here. Errors from here on leave the cleanup to the guard.
+        // Read the device's feature bits. Errors from here on leave the
+        // cleanup to the guard.
         common
             .write_once::<u32>(OFF_DEVICE_FEATURE_SELECT, &0)
             .map_err(|_| BlkError::Register)?;
-        let _features_low: u32 = common
+        let features_low: u32 = common
             .read_once(OFF_DEVICE_FEATURE)
             .map_err(|_| BlkError::Register)?;
         common
@@ -614,16 +670,36 @@ impl VirtioBlk {
         let features_high: u32 = common
             .read_once(OFF_DEVICE_FEATURE)
             .map_err(|_| BlkError::Register)?;
+        // Feature negotiation (spec 2.2.3, section 6, 5.2.3): accept
+        // VIRTIO_F_VERSION_1 and the two block features this driver
+        // implements. A device that does not offer VIRTIO_F_VERSION_1 is
+        // legacy and out of scope.
         if features_high & FEATURE_VERSION_1 == 0 {
             return Err(BlkError::Protocol(
                 "device does not offer VIRTIO_F_VERSION_1",
             ));
         }
+        // VIRTIO_BLK_F_RO (bit 5): the device is read-only. Accept it when
+        // offered and refuse writes before anything is submitted (spec
+        // 5.2.6.1).
+        let read_only = features_low & FEATURE_BLK_RO != 0;
+        // VIRTIO_BLK_F_FLUSH (bit 9): the driver can send a flush request, so
+        // it accepts the feature when offered and refuses flush() otherwise
+        // (spec 5.2.5.1). With it negotiated the device may keep a write-back
+        // cache, so a completed write is not known to be durable until a
+        // flush has completed too.
+        let flush_supported = features_low & FEATURE_BLK_FLUSH != 0;
+        let driver_low = (if read_only { FEATURE_BLK_RO } else { 0 })
+            | (if flush_supported {
+                FEATURE_BLK_FLUSH
+            } else {
+                0
+            });
         common
             .write_once::<u32>(OFF_DRIVER_FEATURE_SELECT, &0)
             .map_err(|_| BlkError::Register)?;
         common
-            .write_once::<u32>(OFF_DRIVER_FEATURE, &0)
+            .write_once::<u32>(OFF_DRIVER_FEATURE, &driver_low)
             .map_err(|_| BlkError::Register)?;
         common
             .write_once::<u32>(OFF_DRIVER_FEATURE_SELECT, &1)
@@ -771,8 +847,9 @@ impl VirtioBlk {
             .common
             .take()
             .ok_or(BlkError::Protocol("guard common mapping missing"))?;
+        // The PCI config ports are only needed for discovery and setup, so
+        // `pci` is released when this function returns.
         Ok(Self {
-            pci,
             common,
             notify,
             notify_queue_offset,
@@ -784,6 +861,8 @@ impl VirtioBlk {
             avail_idx: 0,
             last_used_idx: 0,
             capacity,
+            read_only,
+            flush_supported,
             dead: false,
         })
     }
@@ -839,24 +918,44 @@ impl VirtioBlk {
         Ok(())
     }
 
-    /// Fills the request buffer: header, zeroed data area, and the status
-    /// byte marked unset at REQ_STATUS_OFFSET so a stale device response or
-    /// leftover sector data cannot look like a fresh result.
-    fn fill_request_buffer(dma: &DmaCoherent, sector: u64) -> Result<(), BlkError> {
-        // Fill the request header (spec 5.2.6.1): type IN, reserved, sector.
+    /// Fills the request buffer: header, data area, and the status byte
+    /// marked unset at REQ_STATUS_OFFSET so a stale device response or
+    /// leftover data cannot look like a fresh result.
+    ///
+    /// `payload` is written into the data area. Without one, the area is
+    /// zeroed for requests that carry data and left alone for a flush, which
+    /// carries none (spec 5.2.6.1).
+    fn fill_request_buffer(
+        dma: &DmaCoherent,
+        req_type: u32,
+        sector: u64,
+        payload: Option<&[u8]>,
+    ) -> Result<(), BlkError> {
+        // Fill the request header (spec 5.2.6.1): type, reserved, sector.
         let mut header = [0u8; HEADER_SIZE];
-        header[0..4].copy_from_slice(&REQ_TYPE_IN.to_le_bytes());
+        header[0..4].copy_from_slice(&req_type.to_le_bytes());
         header[8..16].copy_from_slice(&sector.to_le_bytes());
         let mut w = dma.writer();
         let copied = w.write(&mut VmReader::from(&header[..]));
         if copied != HEADER_SIZE {
             return Err(BlkError::Protocol("request header write was short"));
         }
-        // Clear the data area so a device that writes nothing cannot return
-        // the previous sector's contents as this request's data.
-        let cleared = w.fill_zeros(SECTOR_SIZE);
-        if cleared != SECTOR_SIZE {
-            return Err(BlkError::Protocol("data area clear was short"));
+        match payload {
+            Some(bytes) => {
+                let copied = w.write(&mut VmReader::from(bytes));
+                if copied != SECTOR_SIZE {
+                    return Err(BlkError::Protocol("request data write was short"));
+                }
+            }
+            None if req_type != REQ_TYPE_FLUSH => {
+                // Clear the data area so a device that writes nothing cannot
+                // return the previous sector's contents as this request's.
+                let cleared = w.fill_zeros(SECTOR_SIZE);
+                if cleared != SECTOR_SIZE {
+                    return Err(BlkError::Protocol("data area clear was short"));
+                }
+            }
+            None => {}
         }
         // The cursor is now at REQ_STATUS_OFFSET; mark the status unset.
         w.write_once::<u8>(&STATUS_UNSET)
@@ -864,43 +963,63 @@ impl VirtioBlk {
         Ok(())
     }
 
-    /// Reads one 512-byte sector into `out`. Exactly one request is in
-    /// flight; the reused descriptor triple 0,1,2 carries header, data and
-    /// status. Any failure after the notification marks the driver dead, so
-    /// a half-consumed completion can never be reused.
-    #[cfg_attr(not(ktest), allow(dead_code))]
-    pub fn read_sector(
+    /// Runs one request to completion. `which` is REQ_TYPE_IN, REQ_TYPE_OUT
+    /// or REQ_TYPE_FLUSH, and `payload` is the data to write. Exactly one
+    /// request is in flight at a time; descriptors 0 to 2 carry the header,
+    /// the data and the status byte. Any failure after the request is made
+    /// available marks the driver dead, so a half-finished request can never
+    /// be mistaken for a finished one.
+    fn run_request(
         &mut self,
+        which: u32,
         sector: u64,
-        out: &mut [u8; SECTOR_SIZE],
+        payload: Option<&[u8]>,
     ) -> Result<(), BlkError> {
         if self.dead {
             return Err(BlkError::Protocol("driver is dead"));
         }
-        if sector >= self.capacity {
+        // Checks that need no request: a read-only device takes no writes
+        // (spec 5.2.6.1), and no request may reach past the capacity. A flush
+        // has no sector.
+        if which == REQ_TYPE_OUT {
+            check_writable(self.read_only)?;
+        }
+        if which != REQ_TYPE_FLUSH && sector >= self.capacity {
             return Err(BlkError::OutOfRange);
         }
         let req = Self::dma_ref(&self.req_buffer)?;
-        Self::fill_request_buffer(req, sector)?;
+        Self::fill_request_buffer(req, which, sector, payload)?;
 
-        // Chain: header (device reads), data (device writes), status
-        // (device writes).
+        // Chain: header (device reads), data (written by the device for a
+        // read, read by it for a write), status (device writes). A flush
+        // carries no data area at all (spec 5.2.6.1).
         let req_base = u64::try_from(req.paddr()).unwrap_or(u64::MAX);
-        self.write_desc(0, req_base, HEADER_SIZE as u32, DESC_FLAG_NEXT, 1)?;
-        self.write_desc(
-            1,
-            req_base + HEADER_SIZE as u64,
-            SECTOR_SIZE as u32,
-            DESC_FLAG_NEXT | DESC_FLAG_WRITE,
-            2,
-        )?;
-        self.write_desc(
-            2,
-            req_base + (HEADER_SIZE + SECTOR_SIZE) as u64,
-            1,
-            DESC_FLAG_WRITE,
-            0,
-        )?;
+        if which == REQ_TYPE_FLUSH {
+            // Header plus status only; a flush carries no data area.
+            self.write_desc(0, req_base, HEADER_SIZE as u32, DESC_FLAG_NEXT, 1)?;
+            self.write_desc(1, req_base + HEADER_SIZE as u64, 1, DESC_FLAG_WRITE, 0)?;
+        } else {
+            self.write_desc(0, req_base, HEADER_SIZE as u32, DESC_FLAG_NEXT, 1)?;
+            let data_flags = if which == REQ_TYPE_IN {
+                DESC_FLAG_NEXT | DESC_FLAG_WRITE
+            } else {
+                DESC_FLAG_NEXT
+            };
+            self.write_desc(
+                1,
+                req_base + HEADER_SIZE as u64,
+                SECTOR_SIZE as u32,
+                data_flags,
+                2,
+            )?;
+            self.write_desc(
+                2,
+                req_base + (HEADER_SIZE + SECTOR_SIZE) as u64,
+                1,
+                DESC_FLAG_WRITE,
+                0,
+            )?;
+        }
 
         // Put the chain head in the available ring.
         let driver = Self::dma_ref(&self.driver_area)?;
@@ -927,13 +1046,35 @@ impl VirtioBlk {
         // that marks the driver dead, because a request is in flight.
         let next_avail = self.avail_idx.wrapping_add(1);
         let expected_used = self.last_used_idx.wrapping_add(1);
-        if let Err(e) = self.publish_and_wait(driver, req, next_avail, expected_used) {
+        if let Err(e) = self.publish_and_wait(
+            driver,
+            req,
+            next_avail,
+            expected_used,
+            which,
+            if which == REQ_TYPE_FLUSH {
+                HEADER_SIZE
+            } else {
+                REQ_STATUS_OFFSET
+            },
+        ) {
             self.mark_dead();
             return Err(e);
         }
         self.avail_idx = next_avail;
         self.last_used_idx = expected_used;
+        Ok(())
+    }
 
+    /// Reads one 512-byte sector into `out`.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn read_sector(
+        &mut self,
+        sector: u64,
+        out: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), BlkError> {
+        self.run_request(REQ_TYPE_IN, sector, None)?;
+        let req = Self::dma_ref(&self.req_buffer)?;
         // Copy the sector out of DMA memory. The completion was already
         // checked, but a short copy still means the device lied.
         let mut rd = req.reader();
@@ -946,6 +1087,41 @@ impl VirtioBlk {
             return Err(BlkError::Protocol("sector read was short"));
         }
         Ok(())
+    }
+
+    /// Writes one 512-byte sector from `data`. Requires a writable device;
+    /// a read-only one is refused before anything is submitted. If the
+    /// completion does not arrive in time the sector may or may not hold the
+    /// new data, which `WriteOutcomeUnknown` reports. The driver is dead
+    /// afterwards, so a timed-out write is never retried.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), BlkError> {
+        match self.run_request(REQ_TYPE_OUT, sector, Some(&data[..])) {
+            Err(BlkError::Timeout(_)) => Err(BlkError::WriteOutcomeUnknown),
+            other => other,
+        }
+    }
+
+    /// Asks the device to flush its write-back cache. Only valid when
+    /// VIRTIO_BLK_F_FLUSH was negotiated; otherwise flushes are not allowed
+    /// (spec 5.2.5.1) and the call fails without touching the device.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn flush(&mut self) -> Result<(), BlkError> {
+        check_flush_supported(self.flush_supported)?;
+        self.run_request(REQ_TYPE_FLUSH, 0, None)
+    }
+
+    /// True when the device negotiated VIRTIO_BLK_F_RO and takes no writes.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// True when the device negotiated VIRTIO_BLK_F_FLUSH and accepts a
+    /// flush request.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn flush_supported(&self) -> bool {
+        self.flush_supported
     }
 
     /// Reads used.idx from the device area without touching anything else.
@@ -978,6 +1154,8 @@ impl VirtioBlk {
         req: &DmaCoherent,
         next_avail: u16,
         expected_used: u16,
+        which: u32,
+        status_off: usize,
     ) -> Result<(), BlkError> {
         {
             let mut w = driver.writer();
@@ -1017,9 +1195,10 @@ impl VirtioBlk {
         let id: u32 = r.read_once().map_err(|_| BlkError::Register)?;
         let len: u32 = r.read_once().map_err(|_| BlkError::Register)?;
         let mut rr = req.reader();
-        rr.skip(REQ_STATUS_OFFSET);
+        rr.skip(status_off);
         let status: u8 = rr.read_once().map_err(|_| BlkError::Register)?;
-        check_completion(id, len, status)
+        // The used length counts the bytes the device wrote into the buffers.
+        check_completion_with_len(id, len, status, expected_used_len(which))
     }
 
     #[cfg_attr(not(ktest), allow(dead_code))]
@@ -1179,10 +1358,191 @@ mod tests {
         assert!(check_completion(0, COMPLETION_LEN + 1, 0).is_err());
     }
 
+    // Write tests use their own sectors. The host-side checker in
+    // scripts/check-test-disk.sh recomputes the pattern left in WRITE_SECTOR
+    // by the write tests, so no other sector may be mistaken for it.
+    const WRITE_SECTOR: u64 = 100;
+    // Sectors used by the mixed read/write test.
+    const MIX_SECTORS: [u64; 2] = [104, 105];
+
+    fn write_pattern(i: usize) -> u8 {
+        (WRITE_SECTOR as usize).wrapping_add(i) as u8
+    }
+
+    // Byte i of the block written to `sector` on its `pass`-th write. The
+    // pass changes the pattern every time, so a read that returns an older
+    // write is caught.
+    fn mix_pattern(sector: u64, pass: usize, i: usize) -> u8 {
+        (sector as usize + i + 5 * pass) as u8
+    }
+
+    #[ktest]
+    fn virtio_blk_write_read_round_trip() {
+        match with_disk(|disk| {
+            if disk.is_read_only() {
+                panic!("test disk must be writable");
+            }
+            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
+            disk.write_sector(WRITE_SECTOR, &data)?;
+            if disk.flush_supported() {
+                disk.flush()?;
+            }
+            let mut back = [PREFILL; SECTOR_SIZE];
+            disk.read_sector(WRITE_SECTOR, &mut back)?;
+            assert_eq!(back, data);
+            Ok::<(), BlkError>(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("write/read round trip failed: {:?}", e),
+            Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
+    #[ktest]
+    fn virtio_blk_write_leaves_neighbours_intact() {
+        match with_disk(|disk| {
+            // The write belongs to this test, so it checks the same thing
+            // whichever order the tests run in.
+            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
+            disk.write_sector(WRITE_SECTOR, &data)?;
+            expect_pattern(disk, 0, PATTERN_ZERO);
+            expect_pattern(disk, 1, PATTERN_ONE);
+            for sector in [WRITE_SECTOR - 1, WRITE_SECTOR + 1] {
+                let mut buf = [PREFILL; SECTOR_SIZE];
+                // The neighbours were never written, so they must still read
+                // as all zeros from the fresh disk.
+                disk.read_sector(sector, &mut buf)?;
+                assert!(
+                    buf.iter().all(|b| *b == 0),
+                    "sector {} changed after a write to {}",
+                    sector,
+                    WRITE_SECTOR
+                );
+            }
+            Ok::<(), BlkError>(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("neighbour check failed: {:?}", e),
+            Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
+    #[ktest]
+    fn virtio_blk_rejects_out_of_range_write() {
+        match with_disk(|disk| {
+            let capacity = disk.capacity();
+            let zeros = [0u8; SECTOR_SIZE];
+            match disk.write_sector(capacity, &zeros) {
+                Err(BlkError::OutOfRange) => {}
+                Err(e) => panic!("expected OutOfRange, got {:?}", e),
+                Ok(()) => panic!("out-of-range write succeeded"),
+            }
+            // The last sector is in range, and the refused request left the
+            // driver usable.
+            let last = capacity - 1;
+            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
+            disk.write_sector(last, &data)?;
+            let mut back = [PREFILL; SECTOR_SIZE];
+            disk.read_sector(last, &mut back)?;
+            assert_eq!(back, data);
+            Ok::<(), BlkError>(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("out-of-range write check failed: {:?}", e),
+            Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
+    #[ktest]
+    fn virtio_blk_writable_check_is_pure() {
+        // The QEMU test disk is writable, so a real read-only device cannot
+        // be exercised here; the refusal rule is checked purely instead and
+        // write_sector applies it before anything is submitted.
+        assert!(check_writable(false).is_ok());
+        assert!(matches!(check_writable(true), Err(BlkError::ReadOnly)));
+    }
+
+    #[ktest]
+    fn virtio_blk_flush_check_is_pure() {
+        // The test disk offers VIRTIO_BLK_F_FLUSH, so a device without it is
+        // covered by this pure check of the refusal rule alone.
+        assert!(check_flush_supported(true).is_ok());
+        assert!(check_flush_supported(false).is_err());
+    }
+
+    #[ktest]
+    fn virtio_blk_flush_completes() {
+        match with_disk(|disk| {
+            // Without the feature the request is not allowed (spec 5.2.5.1),
+            // so the test needs a disk that offers it.
+            assert!(disk.flush_supported(), "test disk must offer flush");
+            disk.flush()?;
+            Ok::<(), BlkError>(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("flush failed: {:?}", e),
+            Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
+    #[ktest]
+    fn used_length_matches_request_type() {
+        assert_eq!(expected_used_len(REQ_TYPE_IN), COMPLETION_LEN);
+        assert_eq!(expected_used_len(REQ_TYPE_OUT), 1);
+        assert_eq!(expected_used_len(REQ_TYPE_FLUSH), 1);
+    }
+
+    #[ktest]
+    fn virtio_blk_mixed_io_wraps_queue_twice() {
+        match with_disk(|disk| {
+            // Each round writes both sectors and reads them back, four
+            // requests in all, so twenty rounds wrap the 16-entry queue five
+            // times.
+            let rounds = 20;
+            for pass in 0..rounds {
+                for sector in MIX_SECTORS {
+                    let block: [u8; SECTOR_SIZE] =
+                        core::array::from_fn(|i| mix_pattern(sector, pass, i));
+                    disk.write_sector(sector, &block)?;
+                }
+                for sector in MIX_SECTORS {
+                    let mut back = [PREFILL; SECTOR_SIZE];
+                    disk.read_sector(sector, &mut back)?;
+                    for (i, byte) in back.iter().enumerate() {
+                        assert_eq!(
+                            *byte,
+                            mix_pattern(sector, pass, i),
+                            "sector {} byte {} differs on pass {}",
+                            sector,
+                            i,
+                            pass
+                        );
+                    }
+                }
+            }
+            Ok::<(), BlkError>(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => panic!("mixed io failed: {:?}", e),
+            Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
     #[ktest]
     fn completion_rejects_wrong_id() {
         assert!(check_completion(1, COMPLETION_LEN, 0).is_err());
         assert!(check_completion(u32::MAX, COMPLETION_LEN, 0).is_err());
+    }
+
+    // A write or flush completes with only the status byte written, so its
+    // used length is 1; anything else is a protocol error.
+    #[ktest]
+    fn write_completion_requires_status_only_length() {
+        assert!(check_completion_with_len(0, 1, 0, 1).is_ok());
+        assert!(check_completion_with_len(0, 513, 0, 1).is_err());
+        assert!(check_completion_with_len(0, 0, 0, 1).is_err());
+        assert!(check_completion_with_len(0, 1, 1, 1).is_err());
+        assert!(check_completion_with_len(3, 1, 0, 1).is_err());
     }
 
     #[ktest]
@@ -1209,7 +1569,7 @@ mod tests {
                 panic!("failed to clear the status byte");
             }
         }
-        if let Err(e) = VirtioBlk::fill_request_buffer(&dma, 7) {
+        if let Err(e) = VirtioBlk::fill_request_buffer(&dma, REQ_TYPE_IN, 7, None) {
             panic!("fill_request_buffer failed: {:?}", e);
         }
         let mut r = dma.reader();

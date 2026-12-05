@@ -47,6 +47,9 @@ jobs:
         working-directory: kernel
         run: cargo osdk test
 
+      - name: Check written sectors in the test disk
+        run: ./scripts/check-test-disk.sh
+
       - name: Audit test lockfile
         working-directory: kernel
         run: cargo audit --file target/osdk/kernel-test-base/Cargo.lock
