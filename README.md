@@ -1,38 +1,51 @@
+![CUSTOM OS logo](assets/logo.svg)
+
 # CUSTOM OS
 
-A small operating system written in Rust, open source from the start, and built to grow: desktop first, with server and embedded uses in mind later.
+A small operating system written in Rust on the [OSTD](https://github.com/asterinas/asterinas) framework. It boots in QEMU today, and the repository is meant to be copied: [docs/FORKING.md](docs/FORKING.md) explains how to make it yours.
 
-The kernel is built on the [OSTD](https://github.com/asterinas/asterinas) framework, the same memory-safe foundation the Asterinas project uses. Unsafe code stays confined to that small, audited core; everything above it is ordinary safe Rust.
+## What works in QEMU today
 
-## Status
+- Boots through GRUB and UEFI and exits cleanly.
+- Allocates physical frames and heap, runs worker tasks under the scheduler, and counts timer interrupts.
+- A virtio block driver over PCI: the kernel reports the disk size at boot, and the test suite reads and writes single 512-byte sectors and asks the device to flush, all on a disposable disk image.
+- A kernel test suite that runs in QEMU under `cargo osdk test`.
 
-The kernel boots in QEMU, allocates heap and physical memory, runs tasks under a scheduler, and counts periodic timer interrupts. A virtio block driver reads and writes single sectors of a test disk: the kernel itself only reports the disk size at boot, and the tests do the reading and writing. A keyboard driver, networking, a filesystem, and a desktop are still to come.
+Not started yet: keyboard, network, filesystem, shell.
 
 ## Quick start
 
-The full setup (Ubuntu 24.04 or WSL2, the pinned Rust nightly, one OVMF step) is in [docs/BUILD.md](docs/BUILD.md). The short version, from the repository root:
+The one-time setup (Ubuntu 24.04 or WSL2, the pinned Rust nightly, OVMF) is in [docs/BUILD.md](docs/BUILD.md). Then, from the repository root:
 
 ```
+cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 ./scripts/create-test-disk.sh
 cd kernel
 cargo osdk run
+cargo osdk test
 ```
 
-Expected output, with task progress lines in between:
+## Repository layout
 
 ```
-Hello world from guest kernel!
-virtio-blk disk ready, 32768 sectors
+kernel/    the kernel: boot demo, virtio block driver, tests
+scripts/   disk setup, host-side disk check, fork rename check, clean
+docs/      build, architecture, roadmap, forking, licences
+.github/   CI: build, tests, disk check, fmt, clippy, cargo audit, cargo deny
 ```
 
-## Layout
+## Make it yours
 
-```
-kernel/    core kernel
-scripts/   helper scripts for building and testing
-docs/      documentation
-```
+Copy the repository and rename it. [docs/FORKING.md](docs/FORKING.md) lists every place to change, and `scripts/check-fork-rename.sh` proves a renamed copy still builds.
 
-## Contributing
+## Add a driver
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under MIT; see [LICENSE](LICENSE).
+`kernel/src/virtio_blk.rs` is the worked example: a device found over PCI, every device-supplied value checked before use, one request in flight, bounded waits, and tests next to the code. A new driver follows the same shape in its own module. The next driver on the list is the keyboard.
+
+## Checks
+
+Every push runs the kernel build, the QEMU test suite, the host-side disk check, formatting, clippy, cargo audit (known RustSec advisories, against the project and against the lockfiles the kernel builds generate) and cargo deny (licences, bans, sources) in GitHub Actions. The kernel crate denies `unsafe_code`; unsafe stays inside OSTD and the two allocator crates OSDK ships.
+
+## Roadmap and contributing
+
+Where this is going: [docs/ROADMAP.md](docs/ROADMAP.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). MIT; see [LICENSE](LICENSE).

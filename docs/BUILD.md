@@ -102,7 +102,21 @@ KVM is not required. If `/dev/kvm` is available on your machine, this runs faste
 cargo osdk run --qemu-args="-enable-kvm"
 ```
 
-## 6. Docker fallback
+## 6. Cleaning up
+
+The build tree under `kernel/target` grows to well over a gigabyte, and
+`kernel/.osdk` holds the per-checkout OVMF copy, the test disk and the host
+checker binary. None of it is tracked. To remove all of it:
+
+```
+./scripts/clean.sh
+```
+
+Everything removed comes back through the setup steps above and
+`scripts/create-test-disk.sh`. The tracked files are small (about 200 KB in
+total), so a fresh clone is quick; only the build output is heavy.
+
+## 7. Docker fallback
 
 If WSL2 is not an option, the upstream Asterinas development image carries a matching toolchain and OVMF:
 
