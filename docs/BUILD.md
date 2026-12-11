@@ -76,8 +76,8 @@ so it must stay a disposable file:
     ./scripts/create-test-disk.sh
 
 After the tests, this checks that the written pattern reached the image file
-and that sectors 0 and 1 are untouched. It fails on a disk the tests have not
-written to:
+and that sectors 0 and 1 are untouched. It builds a small host-side checker
+with rustc first, and it fails on a disk the tests have not written to:
 
     ./scripts/check-test-disk.sh
 

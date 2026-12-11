@@ -22,6 +22,11 @@ use ostd::sync::Mutex;
 use ostd::task::Task;
 use ostd::timer::Jiffies;
 
+// The disk layout the tests and the host-side checker share.
+#[cfg(ktest)]
+#[path = "test_disk_layout.rs"]
+mod test_disk_layout;
+
 const PCI_CONFIG_ADDRESS: u16 = 0xcf8;
 const PCI_CONFIG_DATA: u16 = 0xcfc;
 const PCI_COMMAND: u8 = 0x04;
@@ -1364,22 +1369,14 @@ mod tests {
         assert!(check_completion(0, COMPLETION_LEN + 1, 0).is_err());
     }
 
-    // Write tests use their own sectors. The host-side checker in
-    // scripts/check-test-disk.sh recomputes the pattern left in WRITE_SECTOR
-    // by the write tests, so no other sector may be mistaken for it.
-    const WRITE_SECTOR: u64 = 100;
-    // Sectors used by the mixed read/write test.
-    const MIX_SECTORS: [u64; 2] = [104, 105];
+    // Which sectors the write tests use, and what they write there, is
+    // defined once in test_disk_layout.rs, together with the expectations
+    // of the host-side checker.
+    use super::test_disk_layout as layout;
 
-    fn write_pattern(i: usize) -> u8 {
-        (WRITE_SECTOR as usize).wrapping_add(i) as u8
-    }
-
-    // Byte i of the block written to `sector` on its `pass`-th write. The
-    // pass changes the pattern every time, so a read that returns an older
-    // write is caught.
-    fn mix_pattern(sector: u64, pass: usize, i: usize) -> u8 {
-        (sector as usize + i + 5 * pass) as u8
+    // The block a test writes to `sector` when it writes it exactly once.
+    fn single_block(sector: u64) -> [u8; SECTOR_SIZE] {
+        core::array::from_fn(|i| layout::pattern_byte(sector, 0, i))
     }
 
     #[ktest]
@@ -1388,13 +1385,14 @@ mod tests {
             if disk.is_read_only() {
                 panic!("test disk must be writable");
             }
-            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
-            disk.write_sector(WRITE_SECTOR, &data)?;
+            let sector = layout::ROUND_TRIP_SECTOR;
+            let data = single_block(sector);
+            disk.write_sector(sector, &data)?;
             if disk.flush_supported() {
                 disk.flush()?;
             }
             let mut back = [PREFILL; SECTOR_SIZE];
-            disk.read_sector(WRITE_SECTOR, &mut back)?;
+            disk.read_sector(sector, &mut back)?;
             assert_eq!(back, data);
             Ok::<(), BlkError>(())
         }) {
@@ -1409,20 +1407,21 @@ mod tests {
         match with_disk(|disk| {
             // The write belongs to this test, so it checks the same thing
             // whichever order the tests run in.
-            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
-            disk.write_sector(WRITE_SECTOR, &data)?;
+            let sector = layout::NEIGHBOUR_TEST_SECTOR;
+            let data = single_block(sector);
+            disk.write_sector(sector, &data)?;
             expect_pattern(disk, 0, PATTERN_ZERO);
             expect_pattern(disk, 1, PATTERN_ONE);
-            for sector in [WRITE_SECTOR - 1, WRITE_SECTOR + 1] {
+            for neighbour in [sector - 1, sector + 1] {
                 let mut buf = [PREFILL; SECTOR_SIZE];
                 // The neighbours were never written, so they must still read
                 // as all zeros from the fresh disk.
-                disk.read_sector(sector, &mut buf)?;
+                disk.read_sector(neighbour, &mut buf)?;
                 assert!(
                     buf.iter().all(|b| *b == 0),
                     "sector {} changed after a write to {}",
-                    sector,
-                    WRITE_SECTOR
+                    neighbour,
+                    sector
                 );
             }
             Ok::<(), BlkError>(())
@@ -1446,7 +1445,7 @@ mod tests {
             // The last sector is in range, and the refused request left the
             // driver usable.
             let last = capacity - 1;
-            let data: [u8; SECTOR_SIZE] = core::array::from_fn(write_pattern);
+            let data = single_block(last);
             disk.write_sector(last, &data)?;
             let mut back = [PREFILL; SECTOR_SIZE];
             disk.read_sector(last, &mut back)?;
@@ -1502,22 +1501,21 @@ mod tests {
     fn virtio_blk_mixed_io_wraps_queue_twice() {
         match with_disk(|disk| {
             // Each round writes both sectors and reads them back, four
-            // requests in all, so twenty rounds wrap the 16-entry queue five
+            // requests in all, so the passes wrap the 16-entry queue five
             // times.
-            let rounds = 20;
-            for pass in 0..rounds {
-                for sector in MIX_SECTORS {
+            for pass in 0..layout::MIX_PASSES {
+                for sector in layout::MIX_SECTORS {
                     let block: [u8; SECTOR_SIZE] =
-                        core::array::from_fn(|i| mix_pattern(sector, pass, i));
+                        core::array::from_fn(|i| layout::pattern_byte(sector, pass, i));
                     disk.write_sector(sector, &block)?;
                 }
-                for sector in MIX_SECTORS {
+                for sector in layout::MIX_SECTORS {
                     let mut back = [PREFILL; SECTOR_SIZE];
                     disk.read_sector(sector, &mut back)?;
                     for (i, byte) in back.iter().enumerate() {
                         assert_eq!(
                             *byte,
-                            mix_pattern(sector, pass, i),
+                            layout::pattern_byte(sector, pass, i),
                             "sector {} byte {} differs on pass {}",
                             sector,
                             i,
@@ -1531,6 +1529,47 @@ mod tests {
             Ok(Ok(())) => {}
             Ok(Err(e)) => panic!("mixed io failed: {:?}", e),
             Err(e) => panic!("virtio-blk open failed: {:?}", e),
+        }
+    }
+
+    // The sector choices live in test_disk_layout.rs. This test fails when
+    // two tests claim the same sector, when a write reaches a sector that
+    // must stay untouched, or when the checker's expectations cover anything
+    // other than exactly the written sectors.
+    #[ktest]
+    fn disk_sectors_do_not_overlap() {
+        // Any capacity above the sector numbers works; this is the size of
+        // the disposable test disk.
+        let capacity = 32768;
+        let written = layout::written_sectors(capacity);
+        for (i, sector) in written.iter().enumerate() {
+            for other in &written[i + 1..] {
+                assert_ne!(sector, other, "two tests write sector {}", sector);
+            }
+        }
+        // The fixed pattern sectors and the neighbours under examination
+        // must never be written.
+        let protected = [
+            layout::PATTERN_SECTORS[0],
+            layout::PATTERN_SECTORS[1],
+            layout::NEIGHBOUR_TEST_SECTOR - 1,
+            layout::NEIGHBOUR_TEST_SECTOR + 1,
+        ];
+        for sector in protected {
+            assert!(
+                !written.contains(&sector),
+                "sector {} must stay unwritten",
+                sector
+            );
+        }
+        for sector in 0..capacity {
+            let mut block = [0u8; 0];
+            assert_eq!(
+                layout::expected_block(sector, capacity, &mut block),
+                written.contains(&sector),
+                "sector {}",
+                sector
+            );
         }
     }
 
