@@ -1,6 +1,6 @@
 # Architecture
 
-One kernel crate, built on a framework that keeps the unsafe code out of our hands.
+One kernel crate, written without `unsafe`, built on a framework that supplies what it needs through safe APIs.
 
 ## The shape
 
@@ -9,14 +9,14 @@ One kernel crate, built on a framework that keeps the unsafe code out of our han
 | kernel crate (this repository)           |
 | safe Rust, #![deny(unsafe_code)]         |
 +------------------------------------------+
-| OSTD framework (upstream dependency)     |
-| all unsafe Rust lives here, audited      |
+| OSTD framework and other dependencies    |
+| contain unsafe; not audited here         |
 +------------------------------------------+
 | hardware (QEMU or a real machine)        |
 +------------------------------------------+
 ```
 
-OSTD is the OS-development framework from the Asterinas project. It owns every piece of code that needs `unsafe` (boot, page tables, interrupts, I/O ports) and exposes safe abstractions on top. Code above OSTD cannot introduce memory-unsafety the compiler cannot see, which is the property we build the whole system on.
+OSTD is the OS-development framework from the Asterinas project. It handles boot, memory management, interrupts and I/O, and this repository uses it only through safe APIs: the kernel crate compiles with `#![deny(unsafe_code)]`, so it contains no `unsafe` of its own. That is the property this project builds on. The dependencies, OSTD included, do contain `unsafe`; this project has not audited them.
 
 ## Boot path
 
@@ -28,7 +28,7 @@ OSTD is the OS-development framework from the Asterinas project. It owns every p
 
 ## Why Rust
 
-A kernel cannot afford a garbage collector, and C's lack of memory safety is the dominant source of kernel vulnerabilities. Rust offers both: systems-level control with no runtime, and compile-time memory safety. Code that must be unsafe is confined to the framework below, so the safety argument stays small and reviewable.
+A kernel cannot afford a garbage collector, and C's lack of memory safety is the dominant source of kernel vulnerabilities. Rust offers both: systems-level control with no runtime, and compile-time memory safety. The kernel crate itself contains no `unsafe` (`#![deny(unsafe_code)]`), so there is none of it to review inside this repository; what the dependencies do is a separate matter.
 
 ## Why OSTD instead of a from-scratch kernel
 

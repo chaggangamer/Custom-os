@@ -75,9 +75,10 @@ so it must stay a disposable file:
 
     ./scripts/create-test-disk.sh
 
-After the tests, this checks that the written pattern reached the image file
-and that sectors 0 and 1 are untouched. It builds a small host-side checker
-with rustc first, and it fails on a disk the tests have not written to:
+After the tests, this checks that every sector the tests write holds the
+pattern they leave there, that sectors 0 and 1 are untouched, and that every
+other sector is still zero. It builds a small host-side checker with rustc
+first, and it fails on a disk the tests have not written to:
 
     ./scripts/check-test-disk.sh
 
@@ -95,6 +96,8 @@ virtio-blk disk ready, 32768 sectors
 ```
 
 The kernel exits QEMU cleanly by itself after printing.
+
+After `cargo osdk test`, `cargo osdk run` boots the leftover test kernel instead of this demo; run the demo before the tests, or delete `kernel/target` and build again in between.
 
 KVM is not required. If `/dev/kvm` is available on your machine, this runs faster:
 
