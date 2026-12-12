@@ -82,7 +82,7 @@ fn demo_main() {
             Some(name) => println!("virtio-input key pressed: {}", name),
             None => println!("virtio-input key pressed: code {}", event.code),
         },
-        Ok(Ok(None)) => println!("virtio-input: no key pressed in 3 seconds"),
+        Ok(Ok(None)) => println!("virtio-input: no key pressed in 1 second"),
         Ok(Err(e)) => println!("virtio-input keyboard unusable; continuing: {:?}", e),
         Err(e) => println!("no virtio-input keyboard; continuing: {:?}", e),
     }

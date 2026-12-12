@@ -6,12 +6,14 @@
 //! receive buffers that must be device-writable and at least one event big
 //! (5.8.6.1). The transport parts come from the shared virtio_pci module.
 //!
-//! Honest scope: the QEMU build available here (8.2.2, Ubuntu) has no
-//! virtio-input device to attach, so only the pure parsing rules below, the
-//! PCI scan that finds no such device, and the boot continuing without a
-//! keyboard are proven. Everything that talks to a device is written to the
-//! same standards as the block driver but has never run against hardware;
-//! it is listed as unproven in the notes.
+//! An earlier session wrongly concluded that no virtio-input device could
+//! be attached: it had tried the device name virtio-input-keyboard-pci and
+//! filtered the device list for "input", while the emulated keyboard is
+//! named virtio-keyboard-pci. That device exists and is attached in
+//! kernel/OSDK.toml, so discovery, configuration reads, queue setup and
+//! buffer publication all run against the real device. What remains
+//! unproven is a key event actually delivered from the host, until the
+//! injection step runs.
 
 use alloc::string::String;
 use core::sync::atomic::{Ordering, fence};
@@ -60,8 +62,10 @@ pub const CFG_EV_BITS: u8 = 0x11;
 pub const CFG_EV_KEY_SUBSEL: u8 = EV_KEY as u8;
 
 // How long the boot demo waits for one key press before continuing on its
-// own. The bound is a deadline plus the shared yield fallback.
-const KEY_WAIT_JIFFIES: u64 = 3_000;
+// own. One second keeps every normal run quick while leaving a wide window
+// for the host to inject a key (the handshake script reacts to the
+// waiting marker). The bound is a deadline plus the shared yield fallback.
+const KEY_WAIT_JIFFIES: u64 = 1_000;
 
 /// Errors from the input driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -731,10 +735,10 @@ impl VirtioInput {
         Ok(Some(event))
     }
 
-    /// Waits a bounded time (three seconds, with the shared yield fallback)
+    /// Waits a bounded time (one second, with the shared yield fallback)
     /// for one key press and returns it. SYN and other events are consumed
     /// and ignored (spec 5.8.6.1). The bound means the caller always gets an
-    /// answer. UNPROVEN: never run against a device.
+    /// answer.
     #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
     pub fn wait_for_key_press(&mut self) -> Result<Option<InputEvent>, InputError> {
         let mut deadline = Jiffies::elapsed();
@@ -949,27 +953,44 @@ mod tests {
     }
 
     #[ktest]
-    fn virtio_input_scan_finds_no_keyboard_here() {
-        // This QEMU build has no virtio-input device (see the module doc);
-        // the bounded scan must say so, naming the requested PCI id
-        // 0x1040 + 18 = 0x1052.
+    fn virtio_input_scan_finds_the_keyboard() {
+        // virtio-keyboard-pci is attached in kernel/OSDK.toml; the bounded
+        // scan must find it as PCI device id 0x1040 + 18 = 0x1052. The scan
+        // acquires and releases the PCI ports, so it does not depend on the
+        // order the tests run in.
         match find_virtio_device(modern_pci_device_id(VIRTIO_INPUT_DEVICE_ID)) {
-            Err(TransportError::Pci(PciError::NoVirtioDevice(id))) => {
-                assert_eq!(id, 0x1052);
-            }
-            other => panic!("expected no input device, got {:?}", other),
+            Ok((_, _, _, device_id)) => assert_eq!(device_id, 0x1052),
+            other => panic!("expected the keyboard on the bus, got {:?}", other),
         }
     }
 
     #[ktest]
-    fn virtio_input_reports_missing_keyboard_consistently() {
-        // The singleton remembers the failed open and reports it again, so
-        // this test does not depend on the order the tests run in.
-        let first = with_keyboard(|_| unreachable!("no keyboard to call"));
-        let second = with_keyboard(|_| unreachable!("no keyboard to call"));
-        match (first, second) {
-            (Err(a), Err(b)) => assert_eq!(a, b),
-            other => panic!("expected two errors, got {:?}", other),
+    fn virtio_input_scan_reports_missing_devices_too() {
+        // The missing-device path stays checkable purely: no virtio network
+        // card (Virtio Device ID 1) is attached in OSDK.toml, so the scan
+        // for PCI id 0x1041 must come back empty.
+        match find_virtio_device(modern_pci_device_id(1)) {
+            Err(TransportError::Pci(PciError::NoVirtioDevice(id))) => assert_eq!(id, 0x1041),
+            other => panic!("expected no network card, got {:?}", other),
+        }
+    }
+
+    #[ktest]
+    fn virtio_input_open_sets_up_eventq_and_reads_config() {
+        // The real device: open() runs the full init sequence and the
+        // configuration reads answer through the config space. The
+        // singleton is reused, so this does not depend on the order the
+        // tests run in.
+        match with_keyboard(|keyboard| {
+            let name = keyboard.device_name()?;
+            let keys = keyboard.keys_supported()?;
+            Ok::<(Option<String>, bool), InputError>((name, keys))
+        }) {
+            Ok(Ok((name, keys))) => {
+                assert!(name.is_some(), "keyboard has no name");
+                assert!(keys, "device does not report key events");
+            }
+            other => panic!("keyboard open failed: {:?}", other),
         }
     }
 
