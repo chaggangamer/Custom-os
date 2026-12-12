@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod virtio_blk;
+mod virtio_pci;
 
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};

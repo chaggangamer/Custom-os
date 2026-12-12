@@ -12,91 +12,40 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-use ostd::arch::device::io_port::ReadWriteAccess;
-use ostd::io::{IoMem, IoPort};
+use crate::virtio_pci::{
+    CONFIG_GENERATION_RETRIES, DESC_FLAG_NEXT, DESC_FLAG_WRITE, DESC_SIZE, FEATURE_VERSION_1,
+    OFF_CONFIG_GENERATION, OFF_DEVICE_FEATURE, OFF_DEVICE_FEATURE_SELECT, OFF_DEVICE_STATUS,
+    OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC, OFF_QUEUE_DEVICE,
+    OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT, OFF_QUEUE_SIZE,
+    PCI_COMMAND, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciAccess, PciError, QUEUE_SIZE_MAX,
+    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, TransportError,
+    deadline, find_virtio_device, map_cap, modern_pci_device_id, poll_expired, reset_and_confirm,
+    set_status,
+};
+use ostd::io::IoMem;
 use ostd::mm::dma::DmaCoherent;
 use ostd::mm::io::util::HasVmReaderWriter;
 use ostd::mm::{HasPaddr, VmIoOnce, VmReader, VmWriter};
 use ostd::prelude::*;
 use ostd::sync::Mutex;
 use ostd::task::Task;
-use ostd::timer::Jiffies;
 
 // The disk layout the tests and the host-side checker share.
 #[cfg(ktest)]
 #[path = "test_disk_layout.rs"]
 mod test_disk_layout;
 
-const PCI_CONFIG_ADDRESS: u16 = 0xcf8;
-const PCI_CONFIG_DATA: u16 = 0xcfc;
-const PCI_COMMAND: u8 = 0x04;
-const PCI_STATUS: u8 = 0x06;
-const PCI_CAPABILITIES_PTR: u8 = 0x34;
-const PCI_BAR0: u8 = 0x10;
-const PCI_COMMAND_MEMORY: u32 = 1 << 1;
-const PCI_COMMAND_MASTER: u32 = 1 << 2;
-const PCI_STATUS_CAP_LIST: u32 = 1 << 4;
-const PCI_CAP_VENDOR: u8 = 0x09;
-const PCI_MAX_CAP_HOPS: usize = 48;
-// Standard PCI config space is 256 bytes; capabilities live in the vendor
-// defined area after the 64-byte header.
-const PCI_CONFIG_SPACE_SIZE: usize = 256;
-const PCI_BAR_COUNT: u8 = 6;
-const VIRTIO_CAP_COMMON_CFG: u8 = 1;
-const VIRTIO_CAP_NOTIFY_CFG: u8 = 2;
-const VIRTIO_CAP_DEVICE_CFG: u8 = 4;
-const VIRTIO_VENDOR_ID: u16 = 0x1af4;
-const VIRTIO_BLOCK_DEVICE_ID: u16 = 0x1042;
-
-// Common configuration registers, offsets follow the field order in spec
-// 4.1.5.3. 64-bit fields are written as two 32-bit halves (spec 4.1.3.1).
-const OFF_DEVICE_FEATURE_SELECT: usize = 0x00;
-const OFF_DEVICE_FEATURE: usize = 0x04;
-const OFF_DRIVER_FEATURE_SELECT: usize = 0x08;
-const OFF_DRIVER_FEATURE: usize = 0x0c;
-const OFF_DEVICE_STATUS: usize = 0x14;
-const OFF_CONFIG_GENERATION: usize = 0x15;
-const OFF_QUEUE_SELECT: usize = 0x16;
-const OFF_QUEUE_SIZE: usize = 0x18;
-const OFF_QUEUE_ENABLE: usize = 0x1c;
-const OFF_QUEUE_NOTIFY_OFF: usize = 0x1e;
-const OFF_QUEUE_DESC: usize = 0x20;
-const OFF_QUEUE_DRIVER: usize = 0x28;
-const OFF_QUEUE_DEVICE: usize = 0x30;
-
-// Device status bits (spec 2.1).
-const STATUS_ACKNOWLEDGE: u8 = 1;
-const STATUS_DRIVER: u8 = 2;
-const STATUS_DRIVER_OK: u8 = 4;
-const STATUS_FEATURES_OK: u8 = 8;
-
-// VIRTIO_F_VERSION_1 is feature bit 32 (spec section 6), seen as bit 0 of
-// the selected upper feature word.
-const FEATURE_VERSION_1: u32 = 1;
+// Virtio Device ID 2 is the block device (spec 5.2.1); its modern PCI
+// device id is 0x1042 (spec 4.1.2.2).
+const VIRTIO_DEVICE_ID: u16 = 2;
 // Block-device feature bits in the low word (spec 5.2.3).
 const FEATURE_BLK_RO: u32 = 1 << 5;
 const FEATURE_BLK_FLUSH: u32 = 1 << 9;
 
-// Split ring descriptor flags (spec 2.7).
-const DESC_FLAG_NEXT: u16 = 1;
-const DESC_FLAG_WRITE: u16 = 2;
-const DESC_SIZE: usize = 16;
 const HEADER_SIZE: usize = 16;
 const SECTOR_SIZE: usize = 512;
-// Maximum queue size the spec allows (spec 2.7 limits it to 32768).
-const QUEUE_SIZE_MAX: u16 = 32768;
 // We use a small ring so the wrap test can exercise index wraparound quickly.
 const QUEUE_SIZE_CAP: u16 = 16;
-// Every poll runs against a two second deadline on the OSTD timer.
-const MAX_POLL_JIFFIES: u64 = 2_000;
-// Fallback bound for a timer that stops advancing entirely. A healthy guest
-// completes each poll within a handful of timer ticks, far before a million
-// task switches, so this cannot fire there; it only fires when nothing else
-// can make progress. It is a backstop, not a calibrated measurement.
-const MAX_POLL_YIELDS: usize = 1_000_000;
-// The device configuration may change under us; retry the generation check a
-// bounded number of times (spec 2.5.1).
-const CONFIG_GENERATION_RETRIES: usize = 8;
 
 #[cfg_attr(not(ktest), allow(dead_code))]
 // VIRTIO_BLK_T_IN (spec 5.2.6.1): read from the disk.
@@ -140,14 +89,6 @@ fn expected_used_len(which: u32) -> u32 {
     }
 }
 
-/// Errors from scanning the PCI bus.
-#[cfg_attr(not(ktest), allow(dead_code))]
-#[derive(Debug, Clone)]
-pub enum PciError {
-    PortUnavailable,
-    NoVirtioBlockDevice,
-}
-
 /// Errors from opening or using the block device. A payload carries the
 /// detail shown when the error is printed and nothing else reads it, which
 /// the dead-code lint reports; each payload expects that lint so the
@@ -174,6 +115,20 @@ pub enum BlkError {
     WriteOutcomeUnknown,
 }
 
+impl From<TransportError> for BlkError {
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Pci(e) => BlkError::Pci(e),
+            TransportError::CapabilityWalk(m) => BlkError::CapabilityWalk(m),
+            TransportError::Bar(m) => BlkError::Bar(m),
+            TransportError::Map => BlkError::Map,
+            TransportError::Register => BlkError::Register,
+            TransportError::Timeout(m) => BlkError::Timeout(m),
+            TransportError::Protocol(m) => BlkError::Protocol(m),
+        }
+    }
+}
+
 /// A write is refused before submission when the device is read-only
 /// (spec 5.2.3, 5.2.6.1).
 fn check_writable(read_only: bool) -> Result<(), BlkError> {
@@ -191,338 +146,6 @@ fn check_flush_supported(supported: bool) -> Result<(), BlkError> {
     } else {
         Err(BlkError::Protocol("device does not support flush"))
     }
-}
-
-fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-    0x8000_0000
-        | (u32::from(bus) << 16)
-        | (u32::from(device) << 11)
-        | (u32::from(function) << 8)
-        | u32::from(offset & 0xfc)
-}
-
-/// Scans the fixed PCI topology for a modern virtio block device. The loop is
-/// bounded by the 256x32x8 address space and returns errors instead of hanging.
-pub fn find_virtio_block() -> Result<(u8, u8, u8, u16), PciError> {
-    let config_address = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_ADDRESS)
-        .map_err(|_| PciError::PortUnavailable)?;
-    let config_data = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_DATA)
-        .map_err(|_| PciError::PortUnavailable)?;
-
-    for bus in 0..=u8::MAX {
-        for device in 0..32u8 {
-            for function in 0..8u8 {
-                config_address.write(pci_config_address(bus, device, function, 0));
-                let id = config_data.read();
-                if id as u16 != VIRTIO_VENDOR_ID {
-                    continue;
-                }
-                let device_id = (id >> 16) as u16;
-                if device_id == VIRTIO_BLOCK_DEVICE_ID {
-                    return Ok((bus, device, function, device_id));
-                }
-            }
-        }
-    }
-    Err(PciError::NoVirtioBlockDevice)
-}
-
-/// Validates one vendor capability before it is used. Everything except
-/// `ptr` originates from the device and is untrusted. Returns an error when
-/// the capability cannot be trusted or does not fit config space.
-fn validate_capability(
-    ptr: u8,
-    cfg_type: u8,
-    cap_len: u8,
-    bar: u8,
-    offset: u32,
-    length: u32,
-) -> Result<(), BlkError> {
-    // PCI capabilities are dword aligned (bits 1:0 of the pointer are
-    // reserved and must be zero).
-    if !ptr.is_multiple_of(4) {
-        return Err(BlkError::CapabilityWalk("capability pointer is unaligned"));
-    }
-    if usize::from(ptr) < 0x40 {
-        return Err(BlkError::CapabilityWalk(
-            "capability pointer inside the standard header",
-        ));
-    }
-    // The whole capability must fit inside config space.
-    let end = usize::from(ptr)
-        .checked_add(usize::from(cap_len))
-        .ok_or(BlkError::CapabilityWalk("capability length overflows"))?;
-    if end > PCI_CONFIG_SPACE_SIZE {
-        return Err(BlkError::CapabilityWalk(
-            "capability extends past config space",
-        ));
-    }
-    // struct virtio_pci_cap is 16 bytes; the notify capability carries four
-    // more bytes for the multiplier (spec 4.1.4.1, 4.1.4.4).
-    let min_len = if cfg_type == VIRTIO_CAP_NOTIFY_CFG {
-        20
-    } else {
-        16
-    };
-    if usize::from(cap_len) < min_len {
-        return Err(BlkError::CapabilityWalk("capability length too small"));
-    }
-    if bar >= PCI_BAR_COUNT {
-        return Err(BlkError::Bar("capability points past the BARs"));
-    }
-    // The declared extent must not overflow a u64 when added to a BAR base.
-    let extent = u64::from(offset).checked_add(u64::from(length));
-    if extent.is_none() {
-        return Err(BlkError::CapabilityWalk("capability extent overflows"));
-    }
-    Ok(())
-}
-
-/// True for the three capability types this driver consumes. Reserved
-/// values (spec 4.1.4) and known but unused structures are ignored.
-fn is_cap_type_used(cfg_type: u8) -> bool {
-    matches!(
-        cfg_type,
-        VIRTIO_CAP_COMMON_CFG | VIRTIO_CAP_NOTIFY_CFG | VIRTIO_CAP_DEVICE_CFG
-    )
-}
-
-/// Holds the two PCI configuration ports for one device so config space can
-/// be read and written without reacquiring them.
-struct PciAccess {
-    address_port: IoPort<u32, ReadWriteAccess>,
-    data_port: IoPort<u32, ReadWriteAccess>,
-    bus: u8,
-    device: u8,
-    function: u8,
-}
-
-impl PciAccess {
-    fn open(bus: u8, device: u8, function: u8) -> Result<Self, PciError> {
-        let address_port = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_ADDRESS)
-            .map_err(|_| PciError::PortUnavailable)?;
-        let data_port = IoPort::<u32, ReadWriteAccess>::acquire(PCI_CONFIG_DATA)
-            .map_err(|_| PciError::PortUnavailable)?;
-        Ok(Self {
-            address_port,
-            data_port,
-            bus,
-            device,
-            function,
-        })
-    }
-
-    fn read_word(&self, offset: u8) -> u32 {
-        self.address_port.write(pci_config_address(
-            self.bus,
-            self.device,
-            self.function,
-            offset,
-        ));
-        self.data_port.read()
-    }
-
-    fn write_word(&self, offset: u8, value: u32) {
-        self.address_port.write(pci_config_address(
-            self.bus,
-            self.device,
-            self.function,
-            offset,
-        ));
-        self.data_port.write(value);
-    }
-}
-
-/// One vendor capability describing where a device structure lives in a BAR.
-#[derive(Debug)]
-struct VirtioCap {
-    bar: u8,
-    offset: u32,
-    length: u32,
-    // Only meaningful for the notify capability.
-    multiplier: u32,
-}
-
-#[derive(Debug, Default)]
-struct VirtioCaps {
-    common: Option<VirtioCap>,
-    notify: Option<VirtioCap>,
-    device: Option<VirtioCap>,
-}
-
-impl VirtioCaps {
-    fn common(&self) -> Result<&VirtioCap, BlkError> {
-        self.common.as_ref().ok_or(BlkError::CapabilityWalk(
-            "no common configuration capability",
-        ))
-    }
-
-    fn notify(&self) -> Result<&VirtioCap, BlkError> {
-        self.notify
-            .as_ref()
-            .ok_or(BlkError::CapabilityWalk("no notify capability"))
-    }
-
-    fn device(&self) -> Result<&VirtioCap, BlkError> {
-        self.device.as_ref().ok_or(BlkError::CapabilityWalk(
-            "no device configuration capability",
-        ))
-    }
-}
-
-impl PciAccess {
-    /// Walks the vendor capability list. The walk is bounded by a hop limit
-    /// and a visited set so a looping or malformed list fails instead of
-    /// hanging (spec 4.1.4, 4.1.5.1.1). All pointer arithmetic uses checked
-    /// operations on device-derived values.
-    fn walk_caps(&self) -> Result<VirtioCaps, BlkError> {
-        // The status register occupies the upper half of the dword at 0x04.
-        let status_word = self.read_word(PCI_STATUS) >> 16;
-        if status_word & PCI_STATUS_CAP_LIST == 0 {
-            return Err(BlkError::CapabilityWalk("device has no capability list"));
-        }
-        // The capabilities pointer is the first byte of the dword at 0x34.
-        let mut ptr = (self.read_word(PCI_CAPABILITIES_PTR) & 0xff) as u8;
-        let mut seen = [0u8; PCI_MAX_CAP_HOPS];
-        let mut caps = VirtioCaps::default();
-        let mut hops = 0;
-        while ptr != 0 {
-            if ptr < 0x40 || hops >= PCI_MAX_CAP_HOPS {
-                return Err(BlkError::CapabilityWalk(
-                    "capability pointer out of range or too many hops",
-                ));
-            }
-            if seen[..hops].contains(&ptr) {
-                return Err(BlkError::CapabilityWalk("capability list loops"));
-            }
-            seen[hops] = ptr;
-            hops += 1;
-
-            let base = self.read_word(ptr);
-            if base as u8 == PCI_CAP_VENDOR {
-                let cfg_type = (base >> 24) as u8;
-                let cap_len = ((base >> 16) & 0xff) as u8;
-                // Offsets within the capability, checked because the pointer
-                // is device-supplied.
-                let offset_word_off = ptr
-                    .checked_add(8)
-                    .ok_or(BlkError::CapabilityWalk("offset overflows"))?;
-                let length_word_off = ptr
-                    .checked_add(12)
-                    .ok_or(BlkError::CapabilityWalk("length overflows"))?;
-                let offset = self.read_word(offset_word_off);
-                let length = self.read_word(length_word_off);
-                // The bar field is the first byte of the dword at ptr+4
-                // (struct virtio_pci_cap, spec 4.1.4.1).
-                let bar_word_off = ptr
-                    .checked_add(4)
-                    .ok_or(BlkError::CapabilityWalk("bar overflows"))?;
-                let bar = self.read_word(bar_word_off) as u8;
-                // Spec 4.1.4: reserved cfg_type values are ignored, and a
-                // structure this driver cannot use is skipped rather than
-                // fatal. Only a missing required structure fails the open.
-                if !is_cap_type_used(cfg_type)
-                    || validate_capability(ptr, cfg_type, cap_len, bar, offset, length).is_err()
-                {
-                    ptr = ((base >> 8) & 0xff) as u8;
-                    continue;
-                }
-                // The multiplier exists only on notify capabilities; other
-                // types never read past their own 16 bytes (spec 4.1.4.1).
-                let multiplier = if cfg_type == VIRTIO_CAP_NOTIFY_CFG {
-                    self.read_word(
-                        ptr.checked_add(16)
-                            .ok_or(BlkError::CapabilityWalk("multiplier overflows"))?,
-                    )
-                } else {
-                    0
-                };
-                let cap = VirtioCap {
-                    bar,
-                    offset,
-                    length,
-                    multiplier,
-                };
-                // Reserved cfg_type values are skipped, and when a device
-                // offers several structures of one type the first in the
-                // list wins (spec 4.1.4).
-                match cfg_type {
-                    VIRTIO_CAP_COMMON_CFG if caps.common.is_none() => caps.common = Some(cap),
-                    VIRTIO_CAP_NOTIFY_CFG if caps.notify.is_none() => caps.notify = Some(cap),
-                    VIRTIO_CAP_DEVICE_CFG if caps.device.is_none() => caps.device = Some(cap),
-                    _ => {}
-                }
-            }
-            ptr = ((base >> 8) & 0xff) as u8;
-        }
-        Ok(caps)
-    }
-
-    /// Decodes the base of one memory BAR, combining the high word for
-    /// 64-bit BARs (spec 4.1.4.1 allows any BAR for a capability).
-    fn bar_base(&self, bar: u8) -> Result<u64, BlkError> {
-        if bar >= PCI_BAR_COUNT {
-            return Err(BlkError::Bar("bar index out of range"));
-        }
-        let low = self.read_word(PCI_BAR0 + 4 * bar);
-        if low & 0x1 != 0 {
-            return Err(BlkError::Bar("i/o space BAR not supported"));
-        }
-        let base = u64::from(low & 0xffff_fff0);
-        if (low >> 1) & 0x3 == 0x2 {
-            let upper = bar
-                .checked_add(1)
-                .ok_or(BlkError::Bar("BAR index overflow"))?;
-            if upper >= PCI_BAR_COUNT {
-                return Err(BlkError::Bar("64-bit BAR has no upper word"));
-            }
-            let high = u64::from(self.read_word(PCI_BAR0 + 4 * upper));
-            Ok(base | (high << 32))
-        } else {
-            Ok(base)
-        }
-    }
-}
-
-/// Maps one capability's declared range inside its BAR.
-///
-/// BAR sizes are not probed: probing requires writing to the BAR registers
-/// with decoding disabled, which this driver does not do. The mapping is
-/// bounded only by the OSTD I/O memory allocator windows and by the checks
-/// in `validate_capability`.
-fn map_cap(pci: &PciAccess, cap: &VirtioCap, min_length: u32) -> Result<IoMem, BlkError> {
-    if cap.length < min_length {
-        return Err(BlkError::CapabilityWalk("capability length too small"));
-    }
-    let base = pci.bar_base(cap.bar)?;
-    let start = base
-        .checked_add(u64::from(cap.offset))
-        .ok_or(BlkError::CapabilityWalk("mapping address overflows"))?;
-    let end = start
-        .checked_add(u64::from(cap.length))
-        .ok_or(BlkError::CapabilityWalk("mapping end overflows"))?;
-    if end > usize::MAX as u64 {
-        return Err(BlkError::CapabilityWalk(
-            "mapping does not fit the platform",
-        ));
-    }
-    IoMem::acquire(start as usize..end as usize).map_err(|_| BlkError::Map)
-}
-
-fn deadline() -> Jiffies {
-    let mut d = Jiffies::elapsed();
-    d.add(MAX_POLL_JIFFIES);
-    d
-}
-
-fn poll_expired(d: &Jiffies, yields: usize) -> bool {
-    Jiffies::elapsed().as_u64() >= d.as_u64() || yields > MAX_POLL_YIELDS
-}
-
-fn set_status(common: &IoMem, status: u8) -> Result<(), BlkError> {
-    common
-        .write_once::<u8>(OFF_DEVICE_STATUS, &status)
-        .map_err(|_| BlkError::Register)
 }
 
 #[cfg_attr(not(ktest), allow(dead_code))]
@@ -610,7 +233,7 @@ impl Drop for OpenGuard {
         let Some(common) = self.common.take() else {
             return;
         };
-        let confirmed = VirtioBlk::reset_and_confirm(&common);
+        let confirmed = reset_and_confirm(&common);
         let areas = [
             self.driver_area.take(),
             self.device_area.take(),
@@ -631,8 +254,9 @@ impl VirtioBlk {
     /// queue 0. Every failure path after the device is touched goes through
     /// the OpenGuard, so no path can skip the reset-or-leak rule.
     pub fn open() -> Result<Self, BlkError> {
-        let (bus, device, function, _) = find_virtio_block().map_err(BlkError::Pci)?;
-        let pci = PciAccess::open(bus, device, function).map_err(BlkError::Pci)?;
+        let (bus, device, function, _) =
+            find_virtio_device(modern_pci_device_id(VIRTIO_DEVICE_ID))?;
+        let pci = PciAccess::open(bus, device, function)?;
 
         // Enable memory space and bus mastering with a read-modify-write of
         // the command register only; the status register is never written so
@@ -889,24 +513,6 @@ impl VirtioBlk {
             flush_supported,
             dead: false,
         })
-    }
-
-    /// Writes 0 to device_status and waits a bounded time for the device to
-    /// clear its status (spec 2.4.2).
-    fn reset_and_confirm(common: &IoMem) -> bool {
-        if common.write_once::<u8>(OFF_DEVICE_STATUS, &0).is_err() {
-            return false;
-        }
-        let d = deadline();
-        let mut yields = 0usize;
-        while !poll_expired(&d, yields) {
-            if let Ok(0) = common.read_once::<u8>(OFF_DEVICE_STATUS) {
-                return true;
-            }
-            yields += 1;
-            Task::yield_now();
-        }
-        false
     }
 
     pub fn capacity(&self) -> u64 {
@@ -1216,7 +822,7 @@ impl VirtioBlk {
     fn mark_dead(&mut self) {
         // Reset with a bounded poll; only free DMA memory when the reset was
         // confirmed, otherwise forget it so it stays allocated.
-        if !Self::reset_and_confirm(&self.common) {
+        if !reset_and_confirm(&self.common) {
             if let Some(area) = self.driver_area.take() {
                 core::mem::forget(area);
             }
@@ -1272,7 +878,7 @@ impl Drop for VirtioBlk {
             // (unconfirmed reset). Either way they are gone from here.
             return;
         }
-        if !Self::reset_and_confirm(&self.common) {
+        if !reset_and_confirm(&self.common) {
             if let Some(area) = self.driver_area.take() {
                 core::mem::forget(area);
             }
@@ -1660,38 +1266,5 @@ mod tests {
             ),
             Err(e) => panic!("flush status byte read failed: {:?}", e),
         }
-    }
-
-    #[ktest]
-    fn reserved_capability_types_are_ignored() {
-        assert!(!is_cap_type_used(0));
-        assert!(!is_cap_type_used(6));
-        assert!(!is_cap_type_used(7));
-        assert!(!is_cap_type_used(10));
-        assert!(is_cap_type_used(VIRTIO_CAP_COMMON_CFG));
-        assert!(is_cap_type_used(VIRTIO_CAP_NOTIFY_CFG));
-        assert!(is_cap_type_used(VIRTIO_CAP_DEVICE_CFG));
-    }
-
-    #[ktest]
-    fn capability_validation_rejects_bad_input() {
-        // A well formed capability passes.
-        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_ok());
-        // Unaligned pointer.
-        assert!(validate_capability(0x42, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
-        // Inside the standard header.
-        assert!(validate_capability(0x20, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
-        // Extends past config space.
-        assert!(validate_capability(0xf8, VIRTIO_CAP_COMMON_CFG, 16, 4, 0, 0x1000).is_err());
-        // Length too small for the structure.
-        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 8, 4, 0, 0x1000).is_err());
-        // Notify capability needs the multiplier bytes.
-        assert!(validate_capability(0x40, VIRTIO_CAP_NOTIFY_CFG, 16, 4, 0, 0x1000).is_err());
-        assert!(validate_capability(0x40, VIRTIO_CAP_NOTIFY_CFG, 20, 4, 0, 0x1000).is_ok());
-        // BAR index past the six PCI BARs.
-        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 6, 0, 0x1000).is_err());
-        // The largest u32 extent still fits a u64, so only the mapping step
-        // can overflow when it adds the BAR base.
-        assert!(validate_capability(0x40, VIRTIO_CAP_COMMON_CFG, 16, 4, u32::MAX, 4).is_ok());
     }
 }
