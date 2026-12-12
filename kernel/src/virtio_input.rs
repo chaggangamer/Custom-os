@@ -208,6 +208,86 @@ pub fn name_from_reply(
     }
 }
 
+/// Writes descriptor `index`: one 8-byte event buffer at
+/// `buffers_base + index * EVENT_SIZE`, device-writable, no next entry
+/// (spec 5.8.6.1). Each field is written through its own fresh writer, so
+/// every offset is absolute (the pattern virtio_blk.rs uses).
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn write_event_descriptor(
+    driver: &DmaCoherent,
+    index: usize,
+    buffers_base: u64,
+) -> Result<(), InputError> {
+    let mut w = driver.writer();
+    w.skip(index * DESC_SIZE);
+    w.write_val::<u64>(&(buffers_base + (index * EVENT_SIZE) as u64))
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    w.write_val::<u32>(&(EVENT_SIZE as u32))
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    w.write_val::<u16>(&DESC_FLAG_WRITE)
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    w.write_val::<u16>(&0)
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    Ok(())
+}
+
+/// Writes available ring entry `entry_slot`, which lives at
+/// `desc_bytes + 4 + 2 * entry_slot`, with the head descriptor index.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn write_avail_entry(
+    driver: &DmaCoherent,
+    desc_bytes: usize,
+    entry_slot: usize,
+    head: u16,
+) -> Result<(), InputError> {
+    let mut w = driver.writer();
+    w.skip(desc_bytes + 4 + 2 * entry_slot);
+    w.write_once::<u16>(&head)
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    Ok(())
+}
+
+/// Writes the available ring index, which lives at `desc_bytes + 2`.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn write_avail_index(driver: &DmaCoherent, desc_bytes: usize, idx: u16) -> Result<(), InputError> {
+    let mut w = driver.writer();
+    w.skip(desc_bytes + 2);
+    w.write_once::<u16>(&idx)
+        .map_err(|_| InputError::Transport(TransportError::Register))?;
+    Ok(())
+}
+
+/// Publishes every receive buffer once: descriptor per buffer, available
+/// ring entry per buffer, then the available index. Each field goes through
+/// its own fresh writer, so every offset is absolute.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn publish_receive_buffers(
+    driver: &DmaCoherent,
+    desc_bytes: usize,
+    buffers_base: u64,
+) -> Result<(), InputError> {
+    for i in 0..EVENT_COUNT {
+        write_event_descriptor(driver, i, buffers_base)?;
+        write_avail_entry(driver, desc_bytes, i, i as u16)?;
+    }
+    write_avail_index(driver, desc_bytes, EVENT_COUNT as u16)
+}
+
+/// Re-queues one buffer after its event was consumed: available ring entry,
+/// then the available index (spec 2.7.13.2). Each field goes through its
+/// own fresh writer.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn requeue_buffer(
+    driver: &DmaCoherent,
+    desc_bytes: usize,
+    avail_slot: usize,
+    head: u16,
+    next_idx: u16,
+) -> Result<(), InputError> {
+    write_avail_entry(driver, desc_bytes, avail_slot, head)?;
+    write_avail_index(driver, desc_bytes, next_idx)
+}
+
 /// A virtio input device over PCI, polling only. Buffers are published on
 /// the eventq and consumed from the used ring; there are no interrupts.
 #[cfg_attr(not(ktest), allow(dead_code))]
@@ -473,28 +553,7 @@ impl VirtioInput {
         // Publish every receive buffer once: each event is its own
         // single-descriptor chain, device-writable (spec 5.8.6.1).
         let buffers_base = u64::try_from(event_buffers.paddr()).unwrap_or(u64::MAX);
-        {
-            let mut w = driver_area.writer();
-            for i in 0..EVENT_COUNT {
-                w.skip(i * DESC_SIZE);
-                w.write_val::<u64>(&(buffers_base + (i * EVENT_SIZE) as u64))
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-                w.write_val::<u32>(&(EVENT_SIZE as u32))
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-                w.write_val::<u16>(&DESC_FLAG_WRITE)
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-                w.write_val::<u16>(&0)
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-            }
-            for i in 0..EVENT_COUNT {
-                w.skip(desc_bytes + 4 + 2 * i);
-                w.write_once::<u16>(&(i as u16))
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-            }
-            w.skip(desc_bytes + 2);
-            w.write_once::<u16>(&(EVENT_COUNT as u16))
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-        }
+        publish_receive_buffers(driver_area, desc_bytes, buffers_base)?;
         fence(Ordering::Release);
         notify
             .write_once::<u16>(notify_queue_offset, &0)
@@ -656,15 +715,13 @@ impl VirtioInput {
         // notification (spec 2.7.13.2).
         let driver = Self::dma_ref(&self.driver_area)?;
         let avail_slot = (self.avail_idx % self.queue_size) as usize;
-        {
-            let mut w = driver.writer();
-            w.skip(self.desc_bytes + 4 + 2 * avail_slot);
-            w.write_once::<u16>(&(id as u16))
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-            w.skip(self.desc_bytes + 2);
-            w.write_once::<u16>(&(self.avail_idx.wrapping_add(1)))
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-        }
+        requeue_buffer(
+            driver,
+            self.desc_bytes,
+            avail_slot,
+            id as u16,
+            self.avail_idx.wrapping_add(1),
+        )?;
         fence(Ordering::Release);
         self.notify
             .write_once::<u16>(self.notify_queue_offset, &0)
@@ -914,5 +971,70 @@ mod tests {
             (Err(a), Err(b)) => assert_eq!(a, b),
             other => panic!("expected two errors, got {:?}", other),
         }
+    }
+
+    // The queue layout is pure bookkeeping on DMA memory and is tested
+    // directly: descriptor i at 16*i, avail entry i at desc_bytes + 4 + 2*i,
+    // the avail index at desc_bytes + 2.
+    fn layout_desc_bytes() -> usize {
+        DESC_SIZE * EVENT_COUNT
+    }
+
+    fn read_u16(dma: &DmaCoherent, offset: usize) -> u16 {
+        let mut r = dma.reader();
+        r.skip(offset);
+        r.read_once()
+            .unwrap_or_else(|e| panic!("u16 read at {} failed: {:?}", offset, e))
+    }
+
+    #[ktest]
+    fn input_layout_descriptors_are_at_16_byte_slots() {
+        let driver = DmaCoherent::alloc(1, true).unwrap();
+        let buffers_base: u64 = 0x0000_1000;
+        publish_receive_buffers(&driver, layout_desc_bytes(), buffers_base);
+        for i in 0..EVENT_COUNT {
+            let mut r = driver.reader();
+            r.skip(i * DESC_SIZE);
+            let addr: u64 = r.read_once().unwrap();
+            let len: u32 = r.read_once().unwrap();
+            let flags: u16 = r.read_once().unwrap();
+            let next: u16 = r.read_once().unwrap();
+            assert_eq!(addr, buffers_base + (i * EVENT_SIZE) as u64, "desc {}", i);
+            assert_eq!(len, EVENT_SIZE as u32, "desc {}", i);
+            assert_eq!(flags, DESC_FLAG_WRITE, "desc {}", i);
+            assert_eq!(next, 0, "desc {}", i);
+        }
+    }
+
+    #[ktest]
+    fn input_layout_avail_entries_and_index() {
+        let driver = DmaCoherent::alloc(1, true).unwrap();
+        let desc_bytes = layout_desc_bytes();
+        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000);
+        for i in 0..EVENT_COUNT {
+            assert_eq!(
+                read_u16(&driver, desc_bytes + 4 + 2 * i),
+                i as u16,
+                "avail entry {}",
+                i
+            );
+        }
+        assert_eq!(
+            read_u16(&driver, desc_bytes + 2),
+            EVENT_COUNT as u16,
+            "avail index"
+        );
+    }
+
+    #[ktest]
+    fn input_layout_requeue_updates_entry_and_index() {
+        let driver = DmaCoherent::alloc(1, true).unwrap();
+        let desc_bytes = layout_desc_bytes();
+        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000);
+        // Slot and head deliberately differ, so a conflation of the two
+        // cannot pass.
+        requeue_buffer(&driver, desc_bytes, 3, 5, 9);
+        assert_eq!(read_u16(&driver, desc_bytes + 4 + 2 * 3), 5, "entry");
+        assert_eq!(read_u16(&driver, desc_bytes + 2), 9, "index");
     }
 }
