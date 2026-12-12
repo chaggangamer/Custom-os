@@ -124,7 +124,6 @@ impl From<TransportError> for BlkError {
             TransportError::Map => BlkError::Map,
             TransportError::Register => BlkError::Register,
             TransportError::Timeout(m) => BlkError::Timeout(m),
-            TransportError::Protocol(m) => BlkError::Protocol(m),
         }
     }
 }

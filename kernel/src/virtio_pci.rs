@@ -76,28 +76,23 @@ pub const MAX_POLL_YIELDS: usize = 1_000_000;
 pub const CONFIG_GENERATION_RETRIES: usize = 8;
 
 /// Errors from scanning the PCI bus.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PciError {
     PortUnavailable,
     // No device with this PCI device id is on the bus; the payload is the
     // requested id, for the error message.
-    NoVirtioDevice(#[expect(dead_code)] u16),
+    NoVirtioDevice(u16),
 }
 
-/// Errors from the shared virtio-over-PCI transport. Timeout and Protocol
-/// are for the drivers to produce on their request paths; nothing in this
-/// module constructs them yet.
-#[derive(Debug, Clone)]
+/// Errors from the shared virtio-over-PCI transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
     Pci(PciError),
     CapabilityWalk(&'static str),
     Bar(&'static str),
     Map,
     Register,
-    #[expect(dead_code)]
     Timeout(&'static str),
-    #[expect(dead_code)]
-    Protocol(&'static str),
 }
 
 /// The PCI Device ID of a modern virtio device: 0x1040 plus the Virtio

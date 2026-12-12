@@ -1,0 +1,918 @@
+//! A minimal virtio input (keyboard) driver built on OSTD public safe APIs.
+//!
+//! It follows VirtIO 1.2 CSD01 section 5.8: device id 18 (5.8.1), one
+//! eventq carrying struct virtio_input_event (5.8.2, 5.8.6), configuration
+//! queried through select/subsel with a size field (5.8.4, 5.8.5.1), and
+//! receive buffers that must be device-writable and at least one event big
+//! (5.8.6.1). The transport parts come from the shared virtio_pci module.
+//!
+//! Honest scope: the QEMU build available here (8.2.2, Ubuntu) has no
+//! virtio-input device to attach, so only the pure parsing rules below, the
+//! PCI scan that finds no such device, and the boot continuing without a
+//! keyboard are proven. Everything that talks to a device is written to the
+//! same standards as the block driver but has never run against hardware;
+//! it is listed as unproven in the notes.
+
+use alloc::string::String;
+use core::sync::atomic::{Ordering, fence};
+
+use crate::virtio_pci::{
+    DESC_FLAG_WRITE, DESC_SIZE, FEATURE_VERSION_1, OFF_DEVICE_FEATURE, OFF_DEVICE_FEATURE_SELECT,
+    OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC, OFF_QUEUE_DEVICE,
+    OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT, OFF_QUEUE_SIZE,
+    PciAccess, QUEUE_SIZE_MAX, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    STATUS_FEATURES_OK, TransportError, deadline, find_virtio_device, map_cap,
+    modern_pci_device_id, poll_expired, reset_and_confirm, set_status,
+};
+use ostd::io::IoMem;
+use ostd::mm::dma::DmaCoherent;
+use ostd::mm::io::util::HasVmReaderWriter;
+use ostd::mm::{HasPaddr, VmIoOnce};
+use ostd::prelude::*;
+use ostd::sync::Mutex;
+use ostd::task::Task;
+use ostd::timer::Jiffies;
+
+// Virtio Device ID 18 is the input device (spec 5.8.1); its modern PCI
+// device id is 0x1052 (spec 4.1.2.2).
+pub const VIRTIO_INPUT_DEVICE_ID: u16 = 18;
+
+// Event types (spec 5.8.6: the fields follow the Linux evdev interface).
+// Values from /usr/include/linux/input-event-codes.h (linux-libc-dev
+// 6.8.0-151.151), the header the spec points at.
+pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
+
+// struct virtio_input_event { le16 type; le16 code; le32 value; } (5.8.6).
+pub const EVENT_SIZE: usize = 8;
+// Receive buffers kept on the eventq (5.8.6.1: the driver SHOULD keep the
+// eventq populated). The device MAY drop events when none are available
+// (5.8.6.2), so more buffers only reduce that risk.
+pub const EVENT_COUNT: usize = 8;
+
+// struct virtio_input_config: select, subsel, size, reserved[5], and a
+// 128-byte union (spec 5.8.4).
+pub const CONFIG_UNION_SIZE: usize = 128;
+// Configuration select values (spec 5.8.4).
+pub const CFG_ID_NAME: u8 = 0x01;
+pub const CFG_EV_BITS: u8 = 0x11;
+// Event type queried to learn whether keys are supported: EV_KEY.
+pub const CFG_EV_KEY_SUBSEL: u8 = EV_KEY as u8;
+
+// How long the boot demo waits for one key press before continuing on its
+// own. The bound is a deadline plus the shared yield fallback.
+const KEY_WAIT_JIFFIES: u64 = 3_000;
+
+/// Errors from the input driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputError {
+    Transport(TransportError),
+    Protocol(&'static str),
+}
+
+/// One input event as the device wrote it (spec 5.8.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputEvent {
+    pub ev_type: u16,
+    pub code: u16,
+    pub value: u32,
+}
+
+impl InputEvent {
+    /// Parses one event from its 8 little-endian bytes.
+    #[cfg_attr(not(ktest), allow(dead_code))]
+    pub fn from_le_bytes(bytes: &[u8; EVENT_SIZE]) -> InputEvent {
+        InputEvent {
+            ev_type: u16::from_le_bytes([bytes[0], bytes[1]]),
+            code: u16::from_le_bytes([bytes[2], bytes[3]]),
+            value: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }
+    }
+}
+
+/// What an event means for this driver. Unknown event types are reported,
+/// never an error: the driver SHOULD ignore events it does not recognize
+/// (spec 5.8.6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    // value 1 means pressed, 0 released, 2 autorepeat (Linux evdev rules).
+    Key { code: u16, pressed: bool },
+    Sync,
+    Other(u16),
+}
+
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn classify(event: &InputEvent) -> EventKind {
+    match event.ev_type {
+        EV_KEY => EventKind::Key {
+            code: event.code,
+            pressed: event.value != 0,
+        },
+        EV_SYN => EventKind::Sync,
+        other => EventKind::Other(other),
+    }
+}
+
+/// A small name table for the boot demo: the digits, the letters, and a few
+/// control keys. All codes are from /usr/include/linux/input-event-codes.h.
+/// Codes without an entry are reported as numbers; a missing name is never
+/// an error.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn key_name(code: u16) -> Option<&'static str> {
+    match code {
+        1 => Some("esc"),
+        2..=11 => Some(match code {
+            2 => "1",
+            3 => "2",
+            4 => "3",
+            5 => "4",
+            6 => "5",
+            7 => "6",
+            8 => "7",
+            9 => "8",
+            10 => "9",
+            _ => "0",
+        }),
+        14 => Some("backspace"),
+        15 => Some("tab"),
+        16 => Some("q"),
+        17 => Some("w"),
+        18 => Some("e"),
+        19 => Some("r"),
+        20 => Some("t"),
+        21 => Some("y"),
+        22 => Some("u"),
+        23 => Some("i"),
+        24 => Some("o"),
+        25 => Some("p"),
+        28 => Some("enter"),
+        29 => Some("leftctrl"),
+        30 => Some("a"),
+        31 => Some("s"),
+        32 => Some("d"),
+        33 => Some("f"),
+        34 => Some("g"),
+        35 => Some("h"),
+        36 => Some("j"),
+        37 => Some("k"),
+        38 => Some("l"),
+        42 => Some("leftshift"),
+        44 => Some("z"),
+        45 => Some("x"),
+        46 => Some("c"),
+        47 => Some("v"),
+        48 => Some("b"),
+        49 => Some("n"),
+        50 => Some("m"),
+        57 => Some("space"),
+        103 => Some("up"),
+        108 => Some("down"),
+        _ => None,
+    }
+}
+
+/// The size rule of a configuration reply: size 0 means the select/subsel
+/// combination is not supported (spec 5.8.5.2); anything above the 128-byte
+/// union cannot be a valid reply (spec 5.8.4). Some(n) is the number of
+/// payload bytes to read.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn config_payload(size: u8) -> Result<Option<usize>, InputError> {
+    match size {
+        0 => Ok(None),
+        s if usize::from(s) <= CONFIG_UNION_SIZE => Ok(Some(usize::from(s))),
+        _ => Err(InputError::Protocol(
+            "config size is larger than the config union",
+        )),
+    }
+}
+
+/// True when `bit` is set in an EV_BITS reply bitmap.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn bitmap_has_bit(bitmap: &[u8], bit: usize) -> bool {
+    bitmap
+        .get(bit / 8)
+        .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+}
+
+/// The device name from a ID_NAME reply. Strings carry no NUL terminator
+/// (spec 5.8.4); bytes beyond `size` are ignored, and non-UTF8 bytes are
+/// replaced rather than trusted.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn name_from_reply(
+    size: u8,
+    string: &[u8; CONFIG_UNION_SIZE],
+) -> Result<Option<String>, InputError> {
+    match config_payload(size)? {
+        None => Ok(None),
+        Some(n) => Ok(Some(String::from_utf8_lossy(&string[..n]).into_owned())),
+    }
+}
+
+/// A virtio input device over PCI, polling only. Buffers are published on
+/// the eventq and consumed from the used ring; there are no interrupts.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub struct VirtioInput {
+    common: IoMem,
+    device_config: IoMem,
+    notify: IoMem,
+    notify_queue_offset: usize,
+    queue_size: u16,
+    // Descriptors and the available ring live in the driver area, the used
+    // ring in the device area, the receive buffers in their own allocation.
+    // The allocations are Options so a failed reset can deliberately leak
+    // them instead of freeing memory the device may still be writing to.
+    driver_area: Option<DmaCoherent>,
+    device_area: Option<DmaCoherent>,
+    event_buffers: Option<DmaCoherent>,
+    desc_bytes: usize,
+    avail_idx: u16,
+    last_used_idx: u16,
+    dead: bool,
+}
+
+/// Cleans up a half-finished open: reset the device with a bounded poll and
+/// free the DMA memory only when the reset was confirmed; otherwise leak it
+/// on purpose. Dropping the guard with all fields taken is a no-op.
+struct OpenGuard {
+    common: Option<IoMem>,
+    driver_area: Option<DmaCoherent>,
+    device_area: Option<DmaCoherent>,
+    event_buffers: Option<DmaCoherent>,
+}
+
+impl OpenGuard {
+    fn common(&self) -> Result<&IoMem, InputError> {
+        self.common
+            .as_ref()
+            .ok_or(InputError::Protocol("guard common mapping missing"))
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        let Some(common) = self.common.take() else {
+            return;
+        };
+        let confirmed = reset_and_confirm(&common);
+        let areas = [
+            self.driver_area.take(),
+            self.device_area.take(),
+            self.event_buffers.take(),
+        ];
+        for area in areas.into_iter().flatten() {
+            if confirmed {
+                drop(area);
+            } else {
+                core::mem::forget(area);
+            }
+        }
+    }
+}
+
+impl VirtioInput {
+    /// Finds the keyboard, brings it through the spec init sequence and
+    /// populates the eventq (spec 5.8.5). UNPROVEN: no QEMU build available
+    /// here has a virtio-input device, so this has never run past the
+    /// discovery step.
+    pub fn open() -> Result<Self, InputError> {
+        let pci_id = modern_pci_device_id(VIRTIO_INPUT_DEVICE_ID);
+        let (bus, device, function, _) =
+            find_virtio_device(pci_id).map_err(InputError::Transport)?;
+        let pci = PciAccess::open(bus, device, function).map_err(InputError::Transport)?;
+
+        // Enable memory space and bus mastering with a read-modify-write of
+        // the command register only; the status register is never written.
+        let command = pci.read_word(crate::virtio_pci::PCI_COMMAND);
+        pci.write_word(
+            crate::virtio_pci::PCI_COMMAND,
+            command | crate::virtio_pci::PCI_COMMAND_MEMORY | crate::virtio_pci::PCI_COMMAND_MASTER,
+        );
+
+        let caps = pci.walk_caps().map_err(InputError::Transport)?;
+        let common_cap = caps.common().map_err(InputError::Transport)?;
+        let notify_cap = caps.notify().map_err(InputError::Transport)?;
+        let device_cap = caps.device().map_err(InputError::Transport)?;
+
+        // struct virtio_input_config is 136 bytes (spec 5.8.4).
+        let common = map_cap(&pci, common_cap, 0x38).map_err(InputError::Transport)?;
+        let device_config = map_cap(&pci, device_cap, 136).map_err(InputError::Transport)?;
+        let mut guard = OpenGuard {
+            common: Some(common),
+            driver_area: None,
+            device_area: None,
+            event_buffers: None,
+        };
+        let common = guard.common()?.clone();
+
+        // Reset and wait for the device to acknowledge it (spec 2.4,
+        // 4.1.5.3); then ACKNOWLEDGE and DRIVER.
+        common
+            .write_once::<u8>(crate::virtio_pci::OFF_DEVICE_STATUS, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let mut yields = 0usize;
+        let d = deadline();
+        loop {
+            let status: u8 = common
+                .read_once(crate::virtio_pci::OFF_DEVICE_STATUS)
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+            if status == 0 {
+                break;
+            }
+            if poll_expired(&d, yields) {
+                return Err(InputError::Transport(TransportError::Timeout(
+                    "device reset",
+                )));
+            }
+            yields += 1;
+            Task::yield_now();
+        }
+        set_status(&common, STATUS_ACKNOWLEDGE | STATUS_DRIVER).map_err(InputError::Transport)?;
+
+        // Feature negotiation (section 6): the input device has no feature
+        // bits (spec 5.8.3), so only VIRTIO_F_VERSION_1 is accepted.
+        common
+            .write_once::<u32>(OFF_DEVICE_FEATURE_SELECT, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let _features_low: u32 = common
+            .read_once(OFF_DEVICE_FEATURE)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        common
+            .write_once::<u32>(OFF_DEVICE_FEATURE_SELECT, &1)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let features_high: u32 = common
+            .read_once(OFF_DEVICE_FEATURE)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        if features_high & FEATURE_VERSION_1 == 0 {
+            return Err(InputError::Protocol(
+                "device does not offer VIRTIO_F_VERSION_1",
+            ));
+        }
+        common
+            .write_once::<u32>(OFF_DRIVER_FEATURE_SELECT, &1)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        common
+            .write_once::<u32>(OFF_DRIVER_FEATURE, &FEATURE_VERSION_1)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+
+        set_status(
+            &common,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
+        )
+        .map_err(InputError::Transport)?;
+        let status: u8 = common
+            .read_once(crate::virtio_pci::OFF_DEVICE_STATUS)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        if status & STATUS_FEATURES_OK == 0 {
+            return Err(InputError::Protocol("device rejected the feature set"));
+        }
+
+        // Queue setup for the eventq (spec 5.8.2, 4.1.5.3, 2.7).
+        common
+            .write_once::<u16>(OFF_QUEUE_SELECT, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let max_size: u16 = common
+            .read_once(OFF_QUEUE_SIZE)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        if max_size == 0
+            || !max_size.is_power_of_two()
+            || max_size > QUEUE_SIZE_MAX
+            || usize::from(max_size) < EVENT_COUNT
+        {
+            return Err(InputError::Protocol("eventq size is unusable"));
+        }
+        let queue_size = EVENT_COUNT as u16;
+        common
+            .write_once::<u16>(OFF_QUEUE_SIZE, &queue_size)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+
+        guard.driver_area = Some(
+            DmaCoherent::alloc(1, true)
+                .map_err(|_| InputError::Transport(TransportError::Register))?,
+        );
+        guard.device_area = Some(
+            DmaCoherent::alloc(1, true)
+                .map_err(|_| InputError::Transport(TransportError::Register))?,
+        );
+        guard.event_buffers = Some(
+            DmaCoherent::alloc(1, true)
+                .map_err(|_| InputError::Transport(TransportError::Register))?,
+        );
+        let driver_area = guard
+            .driver_area
+            .as_ref()
+            .ok_or(InputError::Protocol("driver area missing"))?;
+        let device_area = guard
+            .device_area
+            .as_ref()
+            .ok_or(InputError::Protocol("device area missing"))?;
+        let event_buffers = guard
+            .event_buffers
+            .as_ref()
+            .ok_or(InputError::Protocol("event buffers missing"))?;
+
+        let desc_bytes = DESC_SIZE * queue_size as usize;
+        let driver_base = u64::try_from(driver_area.paddr()).unwrap_or(u64::MAX);
+        let device_base = u64::try_from(device_area.paddr()).unwrap_or(u64::MAX);
+        // 64-bit fields are written as low half then high half with 32-bit
+        // accesses (spec 4.1.3.1).
+        for (offset, value) in [
+            (OFF_QUEUE_DESC, driver_base),
+            (OFF_QUEUE_DRIVER, driver_base + desc_bytes as u64),
+            (OFF_QUEUE_DEVICE, device_base),
+        ] {
+            common
+                .write_once::<u32>(offset, &(value as u32))
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+            common
+                .write_once::<u32>(offset + 4, &((value >> 32) as u32))
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+        }
+
+        let notify_off: u16 = common
+            .read_once(OFF_QUEUE_NOTIFY_OFF)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let multiplier = notify_cap.multiplier;
+        if multiplier != 0 && (!multiplier.is_power_of_two() || multiplier > 4096) {
+            return Err(InputError::Protocol("notify multiplier is invalid"));
+        }
+        // The notify window this queue needs must fit the capability length
+        // (spec 4.1.4.4: cap.length >= queue_notify_off * multiplier + 2).
+        let needed = u64::from(notify_off) * u64::from(multiplier) + 2;
+        if u64::from(notify_cap.length) < needed {
+            return Err(InputError::Transport(TransportError::CapabilityWalk(
+                "notify capability is too short for this queue",
+            )));
+        }
+        let notify_base = pci
+            .bar_base(notify_cap.bar)
+            .map_err(InputError::Transport)?;
+        let notify_start = notify_base
+            .checked_add(u64::from(notify_cap.offset))
+            .ok_or(InputError::Transport(TransportError::CapabilityWalk(
+                "notify mapping overflows",
+            )))?;
+        let notify_end = notify_start
+            .checked_add(needed)
+            .ok_or(InputError::Transport(TransportError::CapabilityWalk(
+                "notify mapping overflows",
+            )))?;
+        let notify = ostd::io::IoMem::acquire(notify_start as usize..notify_end as usize)
+            .map_err(|_| InputError::Transport(TransportError::Map))?;
+        let notify_queue_offset = u64::from(notify_off) as usize * multiplier as usize;
+
+        // Enable the queue, then mark the driver ready.
+        common
+            .write_once::<u16>(OFF_QUEUE_ENABLE, &1)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        set_status(
+            &common,
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
+        )
+        .map_err(InputError::Transport)?;
+
+        // Publish every receive buffer once: each event is its own
+        // single-descriptor chain, device-writable (spec 5.8.6.1).
+        let buffers_base = u64::try_from(event_buffers.paddr()).unwrap_or(u64::MAX);
+        {
+            let mut w = driver_area.writer();
+            for i in 0..EVENT_COUNT {
+                w.skip(i * DESC_SIZE);
+                w.write_val::<u64>(&(buffers_base + (i * EVENT_SIZE) as u64))
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+                w.write_val::<u32>(&(EVENT_SIZE as u32))
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+                w.write_val::<u16>(&DESC_FLAG_WRITE)
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+                w.write_val::<u16>(&0)
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+            }
+            for i in 0..EVENT_COUNT {
+                w.skip(desc_bytes + 4 + 2 * i);
+                w.write_once::<u16>(&(i as u16))
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+            }
+            w.skip(desc_bytes + 2);
+            w.write_once::<u16>(&(EVENT_COUNT as u16))
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+        }
+        fence(Ordering::Release);
+        notify
+            .write_once::<u16>(notify_queue_offset, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+
+        let (driver_area, device_area, event_buffers) = (
+            guard.driver_area.take(),
+            guard.device_area.take(),
+            guard.event_buffers.take(),
+        );
+        let common = guard
+            .common
+            .take()
+            .ok_or(InputError::Protocol("guard common mapping missing"))?;
+        Ok(Self {
+            common,
+            device_config,
+            notify,
+            notify_queue_offset,
+            queue_size,
+            driver_area,
+            device_area,
+            event_buffers,
+            desc_bytes,
+            avail_idx: EVENT_COUNT as u16,
+            last_used_idx: 0,
+            dead: false,
+        })
+    }
+
+    /// Reads the device name through the configuration space (spec 5.8.4,
+    /// 5.8.5.1): select then subsel are written, nothing else. UNPROVEN:
+    /// never run against a device.
+    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    pub fn device_name(&mut self) -> Result<Option<String>, InputError> {
+        if self.dead {
+            return Err(InputError::Protocol("driver is dead"));
+        }
+        self.device_config
+            .write_once::<u8>(0, &CFG_ID_NAME)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        self.device_config
+            .write_once::<u8>(1, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let size: u8 = self
+            .device_config
+            .read_once(2)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let mut string = [0u8; CONFIG_UNION_SIZE];
+        if let Some(n) = config_payload(size)? {
+            for (i, slot) in string.iter_mut().enumerate().take(n) {
+                *slot = self
+                    .device_config
+                    .read_once(8 + i)
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+            }
+        }
+        name_from_reply(size, &string)
+    }
+
+    /// True when the device reports key events in its EV_BITS reply
+    /// (spec 5.8.4). UNPROVEN: never run against a device.
+    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    pub fn keys_supported(&mut self) -> Result<bool, InputError> {
+        if self.dead {
+            return Err(InputError::Protocol("driver is dead"));
+        }
+        self.device_config
+            .write_once::<u8>(0, &CFG_EV_BITS)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        self.device_config
+            .write_once::<u8>(1, &CFG_EV_KEY_SUBSEL)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let size: u8 = self
+            .device_config
+            .read_once(2)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let mut bitmap = [0u8; CONFIG_UNION_SIZE];
+        if let Some(n) = config_payload(size)? {
+            for (i, slot) in bitmap.iter_mut().enumerate().take(n) {
+                *slot = self
+                    .device_config
+                    .read_once(8 + i)
+                    .map_err(|_| InputError::Transport(TransportError::Register))?;
+            }
+        }
+        // size non-zero means the event type is supported (spec 5.8.4).
+        Ok(size != 0 && bitmap_has_bit(&bitmap, usize::from(CFG_EV_KEY_SUBSEL)))
+    }
+
+    fn dma_ref(area: &Option<DmaCoherent>) -> Result<&DmaCoherent, InputError> {
+        area.as_ref().ok_or(InputError::Protocol("driver is dead"))
+    }
+
+    /// Reads used.idx from the device area without touching anything else.
+    fn used_index(device: &DmaCoherent) -> Result<u16, InputError> {
+        fence(Ordering::Acquire);
+        let mut r = device.reader();
+        r.skip(2);
+        r.read_once()
+            .map_err(|_| InputError::Transport(TransportError::Register))
+    }
+
+    /// Consumes one completed event, if the device has written one, and
+    /// re-queues its buffer. The used index must advance by exactly one;
+    /// the used id must be one of the published descriptors and the used
+    /// length exactly one event. Any failure marks the driver dead.
+    /// UNPROVEN: never run against a device.
+    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    pub fn poll(&mut self) -> Result<Option<InputEvent>, InputError> {
+        if self.dead {
+            return Err(InputError::Protocol("driver is dead"));
+        }
+        let device = Self::dma_ref(&self.device_area)?;
+        let seen = Self::used_index(device)?;
+        if seen == self.last_used_idx {
+            return Ok(None);
+        }
+        let expected = self.last_used_idx.wrapping_add(1);
+        if seen != expected {
+            self.mark_dead();
+            return Err(InputError::Protocol("used ring index jumped unexpectedly"));
+        }
+        fence(Ordering::Acquire);
+        let elem_slot = (self.last_used_idx % self.queue_size) as usize;
+        let mut r = device.reader();
+        r.skip(4 + 8 * elem_slot);
+        let id: u32 = r
+            .read_once()
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let len: u32 = r
+            .read_once()
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let id =
+            usize::try_from(id).map_err(|_| InputError::Protocol("used id is out of range"))?;
+        if id >= EVENT_COUNT {
+            self.mark_dead();
+            return Err(InputError::Protocol("used id is not a published buffer"));
+        }
+        if len as usize != EVENT_SIZE {
+            self.mark_dead();
+            return Err(InputError::Protocol("used length is not one event"));
+        }
+        let buffers = Self::dma_ref(&self.event_buffers)?;
+        let mut bytes = [0u8; EVENT_SIZE];
+        let mut r = buffers.reader();
+        r.skip(id * EVENT_SIZE);
+        let copied = {
+            let mut w = ostd::mm::VmWriter::from(&mut bytes[..]);
+            r.read(&mut w)
+        };
+        if copied != EVENT_SIZE {
+            self.mark_dead();
+            return Err(InputError::Protocol("event read was short"));
+        }
+        let event = InputEvent::from_le_bytes(&bytes);
+
+        // Re-queue this buffer: avail ring entry, then the index, then the
+        // notification (spec 2.7.13.2).
+        let driver = Self::dma_ref(&self.driver_area)?;
+        let avail_slot = (self.avail_idx % self.queue_size) as usize;
+        {
+            let mut w = driver.writer();
+            w.skip(self.desc_bytes + 4 + 2 * avail_slot);
+            w.write_once::<u16>(&(id as u16))
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+            w.skip(self.desc_bytes + 2);
+            w.write_once::<u16>(&(self.avail_idx.wrapping_add(1)))
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+        }
+        fence(Ordering::Release);
+        self.notify
+            .write_once::<u16>(self.notify_queue_offset, &0)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.last_used_idx = expected;
+        Ok(Some(event))
+    }
+
+    /// Waits a bounded time (three seconds, with the shared yield fallback)
+    /// for one key press and returns it. SYN and other events are consumed
+    /// and ignored (spec 5.8.6.1). The bound means the caller always gets an
+    /// answer. UNPROVEN: never run against a device.
+    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    pub fn wait_for_key_press(&mut self) -> Result<Option<InputEvent>, InputError> {
+        let mut deadline = Jiffies::elapsed();
+        deadline.add(KEY_WAIT_JIFFIES);
+        let mut yields = 0usize;
+        loop {
+            match self.poll()? {
+                Some(event) => match classify(&event) {
+                    EventKind::Key {
+                        code,
+                        pressed: true,
+                    } => {
+                        return Ok(Some(InputEvent {
+                            ev_type: EV_KEY,
+                            code,
+                            value: 1,
+                        }));
+                    }
+                    _ => {}
+                },
+                None => {}
+            }
+            if poll_expired(&deadline, yields) {
+                return Ok(None);
+            }
+            yields += 1;
+            Task::yield_now();
+        }
+    }
+
+    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    fn mark_dead(&mut self) {
+        // Reset with a bounded poll; only free DMA memory when the reset was
+        // confirmed, otherwise forget it so it stays allocated.
+        if !reset_and_confirm(&self.common) {
+            if let Some(area) = self.driver_area.take() {
+                core::mem::forget(area);
+            }
+            if let Some(area) = self.device_area.take() {
+                core::mem::forget(area);
+            }
+            if let Some(area) = self.event_buffers.take() {
+                core::mem::forget(area);
+            }
+        }
+        self.dead = true;
+    }
+}
+
+// OSTD never recycles acquired MMIO ranges, and an input device belongs to
+// the kernel as a whole, so the driver is opened once and kept for the
+// lifetime of the kernel. A failed open consumes MMIO ranges too, so the
+// first failure is remembered and never retried.
+static KEYBOARD: Mutex<Option<VirtioInput>> = Mutex::new(None);
+static OPEN_FAILED: Mutex<Option<InputError>> = Mutex::new(None);
+
+/// Runs `f` with the keyboard, opening it on first use. A missing keyboard
+/// surfaces as an error and is remembered without retrying. UNPROVEN past
+/// the discovery step: this QEMU has no virtio-input device.
+#[cfg_attr(not(ktest), allow(dead_code))]
+pub fn with_keyboard<R>(f: impl FnOnce(&mut VirtioInput) -> R) -> Result<R, InputError> {
+    let mut guard = KEYBOARD.lock();
+    if guard.is_none() {
+        let failed = OPEN_FAILED.lock();
+        if let Some(e) = failed.as_ref() {
+            return Err(e.clone());
+        }
+        drop(failed);
+        match VirtioInput::open() {
+            Ok(keyboard) => *guard = Some(keyboard),
+            Err(e) => {
+                *OPEN_FAILED.lock() = Some(e.clone());
+                return Err(e);
+            }
+        }
+    }
+    match guard.as_mut() {
+        Some(keyboard) => Ok(f(keyboard)),
+        None => Err(InputError::Protocol("keyboard missing")),
+    }
+}
+
+impl Drop for VirtioInput {
+    fn drop(&mut self) {
+        if self.dead {
+            // mark_dead already reset the device and then either freed the
+            // DMA areas (confirmed reset) or deliberately leaked them
+            // (unconfirmed reset). Either way they are gone from here.
+            return;
+        }
+        if !reset_and_confirm(&self.common) {
+            if let Some(area) = self.driver_area.take() {
+                core::mem::forget(area);
+            }
+            if let Some(area) = self.device_area.take() {
+                core::mem::forget(area);
+            }
+            if let Some(area) = self.event_buffers.take() {
+                core::mem::forget(area);
+            }
+        }
+    }
+}
+
+#[cfg(ktest)]
+mod tests {
+    use super::*;
+    use crate::virtio_pci::PciError;
+
+    // The event an injection would produce for the letter a: EV_KEY,
+    // KEY_A (30), pressed (Linux input-event-codes.h).
+    fn key_a_down() -> [u8; EVENT_SIZE] {
+        let mut bytes = [0u8; EVENT_SIZE];
+        bytes[0..2].copy_from_slice(&EV_KEY.to_le_bytes());
+        bytes[2..4].copy_from_slice(&30u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes
+    }
+
+    #[ktest]
+    fn input_event_parses_little_endian_fields() {
+        let event = InputEvent::from_le_bytes(&key_a_down());
+        assert_eq!(event.ev_type, EV_KEY);
+        assert_eq!(event.code, 30);
+        assert_eq!(event.value, 1);
+    }
+
+    #[ktest]
+    fn input_event_classification() {
+        let down = classify(&InputEvent::from_le_bytes(&key_a_down()));
+        assert_eq!(
+            down,
+            EventKind::Key {
+                code: 30,
+                pressed: true
+            }
+        );
+
+        let mut released = key_a_down();
+        released[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            classify(&InputEvent::from_le_bytes(&released)),
+            EventKind::Key {
+                code: 30,
+                pressed: false
+            }
+        );
+
+        let mut sync = [0u8; EVENT_SIZE];
+        sync[0..2].copy_from_slice(&EV_SYN.to_le_bytes());
+        assert_eq!(classify(&InputEvent::from_le_bytes(&sync)), EventKind::Sync);
+    }
+
+    #[ktest]
+    fn input_unknown_event_type_is_reported_not_rejected() {
+        // spec 5.8.6.1: the driver SHOULD ignore events it does not
+        // recognize; classification never fails.
+        let mut bytes = [0u8; EVENT_SIZE];
+        bytes[0..2].copy_from_slice(&0x99u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&7u16.to_le_bytes());
+        assert_eq!(
+            classify(&InputEvent::from_le_bytes(&bytes)),
+            EventKind::Other(0x99)
+        );
+    }
+
+    #[ktest]
+    fn input_key_names_cover_the_mapped_set_and_none_beyond() {
+        assert_eq!(key_name(30), Some("a"));
+        assert_eq!(key_name(1), Some("esc"));
+        assert_eq!(key_name(28), Some("enter"));
+        assert_eq!(key_name(11), Some("0"));
+        assert_eq!(key_name(103), Some("up"));
+        // Codes outside the small table are reported as numbers by the
+        // caller; the lookup itself stays None without failing.
+        assert_eq!(key_name(30_000), None);
+    }
+
+    #[ktest]
+    fn input_config_size_rules() {
+        // size 0: the combination is not supported (spec 5.8.5.2).
+        assert_eq!(config_payload(0).unwrap(), None);
+        // Within the union: readable.
+        assert_eq!(config_payload(6).unwrap(), Some(6));
+        assert_eq!(config_payload(128).unwrap(), Some(128));
+        // Past the 128-byte union: a protocol error.
+        assert!(config_payload(129).is_err());
+    }
+
+    #[ktest]
+    fn input_bitmap_bits() {
+        let bitmap = [0b0000_0100u8, 0u8, 0u8];
+        assert!(bitmap_has_bit(&bitmap, 2));
+        assert!(!bitmap_has_bit(&bitmap, 1));
+        // A bit beyond the reply's size is simply not set.
+        assert!(!bitmap_has_bit(&bitmap, 100));
+    }
+
+    #[ktest]
+    fn input_name_reply_rules() {
+        let mut string = [0u8; CONFIG_UNION_SIZE];
+        string[..6].copy_from_slice(b"virtio");
+        // Six bytes of name.
+        assert_eq!(
+            name_from_reply(6, &string).unwrap(),
+            Some(String::from("virtio"))
+        );
+        // size 0: no name (spec 5.8.5.2).
+        assert_eq!(name_from_reply(0, &string).unwrap(), None);
+        // Past the union: protocol error.
+        assert!(name_from_reply(200, &string).is_err());
+    }
+
+    #[ktest]
+    fn virtio_input_scan_finds_no_keyboard_here() {
+        // This QEMU build has no virtio-input device (see the module doc);
+        // the bounded scan must say so, naming the requested PCI id
+        // 0x1040 + 18 = 0x1052.
+        match find_virtio_device(modern_pci_device_id(VIRTIO_INPUT_DEVICE_ID)) {
+            Err(TransportError::Pci(PciError::NoVirtioDevice(id))) => {
+                assert_eq!(id, 0x1052);
+            }
+            other => panic!("expected no input device, got {:?}", other),
+        }
+    }
+
+    #[ktest]
+    fn virtio_input_reports_missing_keyboard_consistently() {
+        // The singleton remembers the failed open and reports it again, so
+        // this test does not depend on the order the tests run in.
+        let first = with_keyboard(|_| unreachable!("no keyboard to call"));
+        let second = with_keyboard(|_| unreachable!("no keyboard to call"));
+        match (first, second) {
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            other => panic!("expected two errors, got {:?}", other),
+        }
+    }
+}

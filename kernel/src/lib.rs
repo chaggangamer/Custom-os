@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod virtio_blk;
+mod virtio_input;
 mod virtio_pci;
 
 use core::alloc::Layout;
@@ -73,6 +74,17 @@ fn demo_main() {
         Ok(Ok(capacity)) => println!("virtio-blk disk ready, {} sectors", capacity),
         Ok(Err(e)) => println!("virtio-blk disk unusable; booting without one: {:?}", e),
         Err(e) => println!("no virtio-blk disk; booting without one: {:?}", e),
+    }
+    // A keyboard may be waited for, but only for the bounded time inside
+    // the driver, and boot continues either way.
+    match virtio_input::with_keyboard(|keyboard| keyboard.wait_for_key_press()) {
+        Ok(Ok(Some(event))) => match virtio_input::key_name(event.code) {
+            Some(name) => println!("virtio-input key pressed: {}", name),
+            None => println!("virtio-input key pressed: code {}", event.code),
+        },
+        Ok(Ok(None)) => println!("virtio-input: no key pressed in 3 seconds"),
+        Ok(Err(e)) => println!("virtio-input keyboard unusable; continuing: {:?}", e),
+        Err(e) => println!("no virtio-input keyboard; continuing: {:?}", e),
     }
     println!("spawned 3 worker tasks");
 
