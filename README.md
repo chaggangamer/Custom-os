@@ -9,9 +9,10 @@ A small operating system written in Rust on the [OSTD](https://github.com/asteri
 - Boots through GRUB and UEFI and exits cleanly.
 - Allocates physical frames and heap, runs worker tasks under the scheduler, and counts timer interrupts.
 - A virtio block driver over PCI: the kernel reports the disk size at boot, and the test suite reads and writes single 512-byte sectors and asks the device to flush, all on a disposable disk image.
+- A virtio input (keyboard) driver is compiled in and reports at boot that no keyboard exists. The QEMU build available here ships no virtio-input device to attach, so its device-facing paths are written but not yet exercised; the parsing rules are covered by tests.
 - A kernel test suite that runs in QEMU under `cargo osdk test`.
 
-Not started yet: keyboard, network, filesystem, shell.
+Not started yet: network, filesystem, shell.
 
 ## Quick start
 
@@ -42,7 +43,7 @@ Copy the repository and rename it. [docs/FORKING.md](docs/FORKING.md) lists ever
 
 ## Add a driver
 
-`kernel/src/virtio_blk.rs` is the worked example: a device found over PCI, every device-supplied value checked before use, one request in flight, bounded waits, and tests next to the code. A new driver follows the same shape in its own module. The next driver on the list is the keyboard.
+`kernel/src/virtio_blk.rs` is the worked example: a device found over PCI, every device-supplied value checked before use, one request in flight, bounded waits, and tests next to the code. A new driver follows the same shape in its own module on the shared `virtio_pci` transport; `kernel/src/virtio_input.rs` is a second instance of that shape.
 
 ## Checks
 
