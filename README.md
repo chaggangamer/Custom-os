@@ -31,10 +31,12 @@ The disk script also creates `kernel/.osdk`, which the second line needs.
 ## Repository layout
 
 ```
-kernel/    the kernel: boot demo, virtio block driver, tests
-scripts/   disk setup, host-side disk check, fork rename check, clean
+kernel/    the kernel: boot demo, virtio block and input drivers, tests
+scripts/   disk setup, host-side disk check, keyboard injection handshake,
+           fork rename check, clean
 docs/      build, architecture, roadmap, forking, licences
-.github/   CI: build, tests, disk check, fmt, clippy, cargo audit, cargo deny
+.github/   CI: build, tests, disk check, keyboard handshake, fmt, clippy,
+           cargo audit, cargo deny
 ```
 
 ## Make it yours

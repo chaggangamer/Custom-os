@@ -28,6 +28,8 @@ run_pid=$!
 cd ..
 
 inject() {
+    # A failing injection is a verdict, not a set -e stop: the caller
+    # decides whether to kill the run.
     python3 -I scripts/send-key.py "$SOCKET" a
 }
 
@@ -49,21 +51,22 @@ until grep -q "virtio-input waiting for a key" "$CHECK_LOG" 2>/dev/null; do
 done
 marker_ts=$(date +%s%N)
 
-inject
+if ! inject; then
+    echo "KEY_INJECTION_FAILED: the QMP injection failed"
+    kill_run
+    exit 1
+fi
 inj_ts=$(date +%s%N)
 
+# The kernel waits exactly one second and the injection already fires
+# within ~100 ms of the marker, so a retry after a 2-second poll loop would
+# land outside the window: there is no retry. The key must arrive from this
+# single injection.
 n=0
 key_ts=0
 until grep -q "virtio-input key pressed: a" "$CHECK_LOG" 2>/dev/null; do
     sleep 0.1
     n=$((n + 1))
-    if [ $n -gt 20 ]; then
-        # The kernel's wait is one second; one immediate retry covers a
-        # first injection that landed late in that window.
-        inject
-        inj2_ts=$(date +%s%N)
-        echo "timing: retried injection $(( (inj2_ts - marker_ts) / 1000000 )) ms after the marker"
-    fi
     if [ $n -gt 40 ]; then
         echo "KEY_INJECTION_FAILED: the key never reached the kernel"
         kill_run
