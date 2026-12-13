@@ -589,9 +589,9 @@ impl VirtioInput {
     }
 
     /// Reads the device name through the configuration space (spec 5.8.4,
-    /// 5.8.5.1): select then subsel are written, nothing else. UNPROVEN:
-    /// never run against a device.
-    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    /// 5.8.5.1): select then subsel are written, nothing else. Proven
+    /// against the attached device by the open test.
+    #[cfg_attr(not(ktest), allow(dead_code))]
     pub fn device_name(&mut self) -> Result<Option<String>, InputError> {
         if self.dead {
             return Err(InputError::Protocol("driver is dead"));
@@ -619,8 +619,8 @@ impl VirtioInput {
     }
 
     /// True when the device reports key events in its EV_BITS reply
-    /// (spec 5.8.4). UNPROVEN: never run against a device.
-    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    /// (spec 5.8.4). Proven against the attached device by the open test.
+    #[cfg_attr(not(ktest), allow(dead_code))]
     pub fn keys_supported(&mut self) -> Result<bool, InputError> {
         if self.dead {
             return Err(InputError::Protocol("driver is dead"));
@@ -661,12 +661,15 @@ impl VirtioInput {
             .map_err(|_| InputError::Transport(TransportError::Register))
     }
 
-    /// Consumes one completed event, if the device has written one, and
-    /// re-queues its buffer. The used index must advance by exactly one;
-    /// the used id must be one of the published descriptors and the used
-    /// length exactly one event. Any failure marks the driver dead.
-    /// UNPROVEN: never run against a device.
-    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    /// Consumes every completed event, if the device has written any, and
+    /// re-queues each buffer. The device may complete several buffers
+    /// between two polls: in the evdev model a key press and release arrive
+    /// as separate events, each optionally followed by EV_SYN, so the used
+    /// index may advance by more than one. Completed entries are consumed
+    /// in order; each used id must be one of the published buffers and each
+    /// used length exactly one event. The first key event in the batch is
+    /// returned; other events are consumed and ignored (spec 5.8.6.1). Any
+    /// failure marks the driver dead.
     pub fn poll(&mut self) -> Result<Option<InputEvent>, InputError> {
         if self.dead {
             return Err(InputError::Protocol("driver is dead"));
@@ -676,90 +679,94 @@ impl VirtioInput {
         if seen == self.last_used_idx {
             return Ok(None);
         }
-        let expected = self.last_used_idx.wrapping_add(1);
-        if seen != expected {
-            self.mark_dead();
-            return Err(InputError::Protocol("used ring index jumped unexpectedly"));
-        }
         fence(Ordering::Acquire);
-        let elem_slot = (self.last_used_idx % self.queue_size) as usize;
-        let mut r = device.reader();
-        r.skip(4 + 8 * elem_slot);
-        let id: u32 = r
-            .read_once()
-            .map_err(|_| InputError::Transport(TransportError::Register))?;
-        let len: u32 = r
-            .read_once()
-            .map_err(|_| InputError::Transport(TransportError::Register))?;
-        let id =
-            usize::try_from(id).map_err(|_| InputError::Protocol("used id is out of range"))?;
-        if id >= EVENT_COUNT {
-            self.mark_dead();
-            return Err(InputError::Protocol("used id is not a published buffer"));
-        }
-        if len as usize != EVENT_SIZE {
-            self.mark_dead();
-            return Err(InputError::Protocol("used length is not one event"));
-        }
-        let buffers = Self::dma_ref(&self.event_buffers)?;
-        let mut bytes = [0u8; EVENT_SIZE];
-        let mut r = buffers.reader();
-        r.skip(id * EVENT_SIZE);
-        let copied = {
-            let mut w = ostd::mm::VmWriter::from(&mut bytes[..]);
-            r.read(&mut w)
-        };
-        if copied != EVENT_SIZE {
-            self.mark_dead();
-            return Err(InputError::Protocol("event read was short"));
-        }
-        let event = InputEvent::from_le_bytes(&bytes);
+        let mut key_event = None;
+        while self.last_used_idx != seen {
+            let elem_slot = (self.last_used_idx % self.queue_size) as usize;
+            let mut r = device.reader();
+            r.skip(4 + 8 * elem_slot);
+            let id: u32 = r
+                .read_once()
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+            let len: u32 = r
+                .read_once()
+                .map_err(|_| InputError::Transport(TransportError::Register))?;
+            let id =
+                usize::try_from(id).map_err(|_| InputError::Protocol("used id is out of range"))?;
+            if id >= EVENT_COUNT {
+                self.mark_dead();
+                return Err(InputError::Protocol("used id is not a published buffer"));
+            }
+            if len as usize != EVENT_SIZE {
+                self.mark_dead();
+                return Err(InputError::Protocol("used length is not one event"));
+            }
+            let buffers = Self::dma_ref(&self.event_buffers)?;
+            let mut bytes = [0u8; EVENT_SIZE];
+            let mut r = buffers.reader();
+            r.skip(id * EVENT_SIZE);
+            let copied = {
+                let mut w = ostd::mm::VmWriter::from(&mut bytes[..]);
+                r.read(&mut w)
+            };
+            if copied != EVENT_SIZE {
+                self.mark_dead();
+                return Err(InputError::Protocol("event read was short"));
+            }
+            let event = InputEvent::from_le_bytes(&bytes);
 
-        // Re-queue this buffer: avail ring entry, then the index, then the
-        // notification (spec 2.7.13.2).
-        let driver = Self::dma_ref(&self.driver_area)?;
-        let avail_slot = (self.avail_idx % self.queue_size) as usize;
-        requeue_buffer(
-            driver,
-            self.desc_bytes,
-            avail_slot,
-            id as u16,
-            self.avail_idx.wrapping_add(1),
-        )?;
+            // Re-queue this buffer: avail ring entry, then the index (spec
+            // 2.7.13.2). One fence and one notification cover the whole
+            // batch, after the loop.
+            let driver = Self::dma_ref(&self.driver_area)?;
+            let avail_slot = (self.avail_idx % self.queue_size) as usize;
+            requeue_buffer(
+                driver,
+                self.desc_bytes,
+                avail_slot,
+                id as u16,
+                self.avail_idx.wrapping_add(1),
+            )?;
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            self.last_used_idx = self.last_used_idx.wrapping_add(1);
+            if key_event.is_none()
+                && let EventKind::Key { code, pressed } = classify(&event)
+            {
+                key_event = Some(InputEvent {
+                    ev_type: EV_KEY,
+                    code,
+                    value: if pressed { 1 } else { 0 },
+                });
+            }
+        }
         fence(Ordering::Release);
         self.notify
             .write_once::<u16>(self.notify_queue_offset, &0)
             .map_err(|_| InputError::Transport(TransportError::Register))?;
-        self.avail_idx = self.avail_idx.wrapping_add(1);
-        self.last_used_idx = expected;
-        Ok(Some(event))
+        Ok(key_event)
     }
 
     /// Waits a bounded time (one second, with the shared yield fallback)
     /// for one key press and returns it. SYN and other events are consumed
     /// and ignored (spec 5.8.6.1). The bound means the caller always gets an
-    /// answer.
-    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
+    /// answer. Runs at every boot; the injected-key path is proven by the
+    /// QMP handshake.
     pub fn wait_for_key_press(&mut self) -> Result<Option<InputEvent>, InputError> {
         let mut deadline = Jiffies::elapsed();
         deadline.add(KEY_WAIT_JIFFIES);
         let mut yields = 0usize;
         loop {
-            match self.poll()? {
-                Some(event) => match classify(&event) {
-                    EventKind::Key {
-                        code,
-                        pressed: true,
-                    } => {
-                        return Ok(Some(InputEvent {
-                            ev_type: EV_KEY,
-                            code,
-                            value: 1,
-                        }));
-                    }
-                    _ => {}
-                },
-                None => {}
+            if let Some(event) = self.poll()?
+                && let EventKind::Key {
+                    code,
+                    pressed: true,
+                } = classify(&event)
+            {
+                return Ok(Some(InputEvent {
+                    ev_type: EV_KEY,
+                    code,
+                    value: 1,
+                }));
             }
             if poll_expired(&deadline, yields) {
                 return Ok(None);
@@ -769,7 +776,6 @@ impl VirtioInput {
         }
     }
 
-    #[allow(dead_code)] // no QEMU build here can attach a virtio-input device
     fn mark_dead(&mut self) {
         // Reset with a bounded poll; only free DMA memory when the reset was
         // confirmed, otherwise forget it so it stays allocated.

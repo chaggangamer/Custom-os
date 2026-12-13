@@ -76,8 +76,13 @@ fn demo_main() {
         Err(e) => println!("no virtio-blk disk; booting without one: {:?}", e),
     }
     // A keyboard may be waited for, but only for the bounded time inside
-    // the driver, and boot continues either way.
-    match virtio_input::with_keyboard(|keyboard| keyboard.wait_for_key_press()) {
+    // the driver, and boot continues either way. The marker line is the
+    // handshake signal for scripts/test-keyboard.sh, which injects a key
+    // through QMP at this point.
+    match virtio_input::with_keyboard(|keyboard| {
+        println!("virtio-input waiting for a key");
+        keyboard.wait_for_key_press()
+    }) {
         Ok(Ok(Some(event))) => match virtio_input::key_name(event.code) {
             Some(name) => println!("virtio-input key pressed: {}", name),
             None => println!("virtio-input key pressed: code {}", event.code),
