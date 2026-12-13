@@ -10,10 +10,10 @@
 //! be attached: it had tried the device name virtio-input-keyboard-pci and
 //! filtered the device list for "input", while the emulated keyboard is
 //! named virtio-keyboard-pci. That device exists and is attached in
-//! kernel/OSDK.toml, so discovery, configuration reads, queue setup and
-//! buffer publication all run against the real device. What remains
-//! unproven is a key event actually delivered from the host, until the
-//! injection step runs.
+//! kernel/OSDK.toml. Proven against it: discovery, configuration reads,
+//! queue setup, buffer publication, and key delivery — scripts/
+//! test-keyboard.sh injects the letter a through a QMP socket and the
+//! kernel prints the key name it received.
 
 use alloc::string::String;
 use core::sync::atomic::{Ordering, fence};
@@ -261,6 +261,21 @@ fn write_avail_index(driver: &DmaCoherent, desc_bytes: usize, idx: u16) -> Resul
     Ok(())
 }
 
+/// The used index may advance by at most the queue size — the number of
+/// outstanding buffers — measured with wrapping subtraction, so a jump past
+/// that (a device lie, or lost completions) is refused. A span of zero
+/// means nothing completed; the caller treats that as no event.
+#[cfg_attr(not(ktest), allow(dead_code))]
+fn check_used_index_span(seen: u16, last_used_idx: u16, queue_size: u16) -> Result<(), InputError> {
+    let span = seen.wrapping_sub(last_used_idx);
+    if span > queue_size {
+        return Err(InputError::Protocol(
+            "used ring index jumped past the outstanding buffers",
+        ));
+    }
+    Ok(())
+}
+
 /// Publishes every receive buffer once: descriptor per buffer, available
 /// ring entry per buffer, then the available index. Each field goes through
 /// its own fresh writer, so every offset is absolute.
@@ -355,9 +370,9 @@ impl Drop for OpenGuard {
 
 impl VirtioInput {
     /// Finds the keyboard, brings it through the spec init sequence and
-    /// populates the eventq (spec 5.8.5). UNPROVEN: no QEMU build available
-    /// here has a virtio-input device, so this has never run past the
-    /// discovery step.
+    /// populates the eventq (spec 5.8.5). Runs against the attached
+    /// virtio-keyboard-pci in QEMU; the open test proves the config reads
+    /// and the queue setup.
     pub fn open() -> Result<Self, InputError> {
         let pci_id = modern_pci_device_id(VIRTIO_INPUT_DEVICE_ID);
         let (bus, device, function, _) =
@@ -661,15 +676,14 @@ impl VirtioInput {
             .map_err(|_| InputError::Transport(TransportError::Register))
     }
 
-    /// Consumes every completed event, if the device has written any, and
-    /// re-queues each buffer. The device may complete several buffers
-    /// between two polls: in the evdev model a key press and release arrive
-    /// as separate events, each optionally followed by EV_SYN, so the used
-    /// index may advance by more than one. Completed entries are consumed
-    /// in order; each used id must be one of the published buffers and each
-    /// used length exactly one event. The first key event in the batch is
-    /// returned; other events are consumed and ignored (spec 5.8.6.1). Any
-    /// failure marks the driver dead.
+    /// Consumes exactly one completed entry per call and returns that
+    /// event, whatever its kind. The caller loops; the device may complete
+    /// several buffers between two polls (press, release and EV_SYN arrive
+    /// as separate buffers), so the used index may advance by more than
+    /// one — but never by more than the queue size, else the driver is
+    /// dead. Each used id must be one of the published buffers and each
+    /// used length exactly one event. Any failure marks the driver dead.
+    /// The notification is the caller's job, after the fence below.
     pub fn poll(&mut self) -> Result<Option<InputEvent>, InputError> {
         if self.dead {
             return Err(InputError::Protocol("driver is dead"));
@@ -679,76 +693,68 @@ impl VirtioInput {
         if seen == self.last_used_idx {
             return Ok(None);
         }
-        fence(Ordering::Acquire);
-        let mut key_event = None;
-        while self.last_used_idx != seen {
-            let elem_slot = (self.last_used_idx % self.queue_size) as usize;
-            let mut r = device.reader();
-            r.skip(4 + 8 * elem_slot);
-            let id: u32 = r
-                .read_once()
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-            let len: u32 = r
-                .read_once()
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-            let id =
-                usize::try_from(id).map_err(|_| InputError::Protocol("used id is out of range"))?;
-            if id >= EVENT_COUNT {
-                self.mark_dead();
-                return Err(InputError::Protocol("used id is not a published buffer"));
-            }
-            if len as usize != EVENT_SIZE {
-                self.mark_dead();
-                return Err(InputError::Protocol("used length is not one event"));
-            }
-            let buffers = Self::dma_ref(&self.event_buffers)?;
-            let mut bytes = [0u8; EVENT_SIZE];
-            let mut r = buffers.reader();
-            r.skip(id * EVENT_SIZE);
-            let copied = {
-                let mut w = ostd::mm::VmWriter::from(&mut bytes[..]);
-                r.read(&mut w)
-            };
-            if copied != EVENT_SIZE {
-                self.mark_dead();
-                return Err(InputError::Protocol("event read was short"));
-            }
-            let event = InputEvent::from_le_bytes(&bytes);
-
-            // Re-queue this buffer: avail ring entry, then the index (spec
-            // 2.7.13.2). One fence and one notification cover the whole
-            // batch, after the loop.
-            let driver = Self::dma_ref(&self.driver_area)?;
-            let avail_slot = (self.avail_idx % self.queue_size) as usize;
-            requeue_buffer(
-                driver,
-                self.desc_bytes,
-                avail_slot,
-                id as u16,
-                self.avail_idx.wrapping_add(1),
-            )?;
-            self.avail_idx = self.avail_idx.wrapping_add(1);
-            self.last_used_idx = self.last_used_idx.wrapping_add(1);
-            if key_event.is_none()
-                && let EventKind::Key { code, pressed } = classify(&event)
-            {
-                key_event = Some(InputEvent {
-                    ev_type: EV_KEY,
-                    code,
-                    value: if pressed { 1 } else { 0 },
-                });
-            }
+        if let Err(e) = check_used_index_span(seen, self.last_used_idx, self.queue_size) {
+            self.mark_dead();
+            return Err(e);
         }
+        fence(Ordering::Acquire);
+        let elem_slot = (self.last_used_idx % self.queue_size) as usize;
+        let mut r = device.reader();
+        r.skip(4 + 8 * elem_slot);
+        let id: u32 = r
+            .read_once()
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let len: u32 = r
+            .read_once()
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+        let id =
+            usize::try_from(id).map_err(|_| InputError::Protocol("used id is out of range"))?;
+        if id >= EVENT_COUNT {
+            self.mark_dead();
+            return Err(InputError::Protocol("used id is not a published buffer"));
+        }
+        if len as usize != EVENT_SIZE {
+            self.mark_dead();
+            return Err(InputError::Protocol("used length is not one event"));
+        }
+        let buffers = Self::dma_ref(&self.event_buffers)?;
+        let mut bytes = [0u8; EVENT_SIZE];
+        let mut r = buffers.reader();
+        r.skip(id * EVENT_SIZE);
+        let copied = {
+            let mut w = ostd::mm::VmWriter::from(&mut bytes[..]);
+            r.read(&mut w)
+        };
+        if copied != EVENT_SIZE {
+            self.mark_dead();
+            return Err(InputError::Protocol("event read was short"));
+        }
+        let event = InputEvent::from_le_bytes(&bytes);
+
+        // Re-queue this buffer: avail ring entry, then the index (spec
+        // 2.7.13.2).
+        let driver = Self::dma_ref(&self.driver_area)?;
+        let avail_slot = (self.avail_idx % self.queue_size) as usize;
+        requeue_buffer(
+            driver,
+            self.desc_bytes,
+            avail_slot,
+            id as u16,
+            self.avail_idx.wrapping_add(1),
+        )?;
         fence(Ordering::Release);
         self.notify
             .write_once::<u16>(self.notify_queue_offset, &0)
             .map_err(|_| InputError::Transport(TransportError::Register))?;
-        Ok(key_event)
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        self.last_used_idx = self.last_used_idx.wrapping_add(1);
+        Ok(Some(event))
     }
 
     /// Waits a bounded time (one second, with the shared yield fallback)
-    /// for one key press and returns it. SYN and other events are consumed
-    /// and ignored (spec 5.8.6.1). The bound means the caller always gets an
+    /// for one pressed key and returns it. poll() delivers one event per
+    /// call, whatever its kind; releases, SYN and unknown events are simply
+    /// not returned by this loop. The bound means the caller always gets an
     /// answer. Runs at every boot; the injected-key path is proven by the
     /// QMP handshake.
     pub fn wait_for_key_press(&mut self) -> Result<Option<InputEvent>, InputError> {
@@ -802,8 +808,9 @@ static KEYBOARD: Mutex<Option<VirtioInput>> = Mutex::new(None);
 static OPEN_FAILED: Mutex<Option<InputError>> = Mutex::new(None);
 
 /// Runs `f` with the keyboard, opening it on first use. A missing keyboard
-/// surfaces as an error and is remembered without retrying. UNPROVEN past
-/// the discovery step: this QEMU has no virtio-input device.
+/// surfaces as an error and is remembered without retrying. The demo calls
+/// this at every boot; the open test and the QMP handshake prove it against
+/// the attached device.
 #[cfg_attr(not(ktest), allow(dead_code))]
 pub fn with_keyboard<R>(f: impl FnOnce(&mut VirtioInput) -> R) -> Result<R, InputError> {
     let mut guard = KEYBOARD.lock();
@@ -1000,6 +1007,110 @@ mod tests {
         }
     }
 
+    #[ktest]
+    fn input_used_index_span_rules() {
+        // The used index may advance by up to the queue size (the number of
+        // outstanding buffers); anything further is a device lie.
+        let queue = EVENT_COUNT as u16;
+        assert!(check_used_index_span(0, 0, queue).is_ok(), "equal");
+        assert!(check_used_index_span(1, 0, queue).is_ok(), "one ahead");
+        assert!(
+            check_used_index_span(queue, 0, queue).is_ok(),
+            "queue ahead"
+        );
+        assert!(
+            check_used_index_span(queue + 1, 0, queue).is_err(),
+            "one more than the queue size"
+        );
+        // Wraparound across 0xffff: last 0xfffe, seen 0x0001 is a span of 3.
+        assert!(check_used_index_span(1, 0xfffe, queue).is_ok(), "wrap ok");
+        assert!(check_used_index_span(0, 0xffff, queue).is_ok(), "wrap 1");
+    }
+
+    #[ktest]
+    fn input_poll_consumes_entries_in_order() {
+        // Simulate press a, release a, press b as three completed entries in
+        // the real device's rings: the driver must deliver them in order,
+        // one per poll call, and then report nothing.
+        match with_keyboard(|keyboard| {
+            let start = keyboard.last_used_idx;
+            let events = [
+                InputEvent {
+                    ev_type: EV_KEY,
+                    code: 30,
+                    value: 1,
+                },
+                InputEvent {
+                    ev_type: EV_KEY,
+                    code: 30,
+                    value: 0,
+                },
+                InputEvent {
+                    ev_type: EV_KEY,
+                    code: 48,
+                    value: 1,
+                },
+            ];
+            for (i, event) in events.iter().enumerate() {
+                let completed = start + i as u16;
+                let elem_slot = (completed % keyboard.queue_size) as usize;
+                let id = completed % keyboard.queue_size;
+                // The used entry: head descriptor and the bytes written.
+                let mut w = keyboard.device_area.as_ref().unwrap().writer();
+                w.skip(4 + 8 * elem_slot);
+                w.write_val::<u32>(&(id as u32))
+                    .map_err(|_| InputError::Protocol("simulation write failed"))?;
+                w.write_val::<u32>(&(EVENT_SIZE as u32))
+                    .map_err(|_| InputError::Protocol("simulation write failed"))?;
+                // The event bytes in the buffer the id points at.
+                let mut w = keyboard.event_buffers.as_ref().unwrap().writer();
+                w.skip(id as usize * EVENT_SIZE);
+                w.write_val::<u16>(&event.ev_type)
+                    .map_err(|_| InputError::Protocol("simulation write failed"))?;
+                w.write_val::<u16>(&event.code)
+                    .map_err(|_| InputError::Protocol("simulation write failed"))?;
+                w.write_val::<u32>(&event.value)
+                    .map_err(|_| InputError::Protocol("simulation write failed"))?;
+            }
+            // The device side of the used index: three completions.
+            let mut w = keyboard.device_area.as_ref().unwrap().writer();
+            w.skip(2);
+            w.write_val::<u16>(&(start + 3))
+                .map_err(|_| InputError::Protocol("simulation write failed"))?;
+            Ok::<(), InputError>(())
+        }) {
+            Ok(Ok(())) => {}
+            other => panic!("simulation setup failed: {:?}", other),
+        }
+        let expected = [
+            InputEvent {
+                ev_type: EV_KEY,
+                code: 30,
+                value: 1,
+            },
+            InputEvent {
+                ev_type: EV_KEY,
+                code: 30,
+                value: 0,
+            },
+            InputEvent {
+                ev_type: EV_KEY,
+                code: 48,
+                value: 1,
+            },
+        ];
+        for event in expected {
+            match with_keyboard(|keyboard| keyboard.poll()) {
+                Ok(Ok(Some(got))) => assert_eq!(got, event, "event out of order"),
+                other => panic!("expected {:?}, got {:?}", event, other),
+            }
+        }
+        match with_keyboard(|keyboard| keyboard.poll()) {
+            Ok(Ok(None)) => {}
+            other => panic!("expected no event after the batch, got {:?}", other),
+        }
+    }
+
     // The queue layout is pure bookkeeping on DMA memory and is tested
     // directly: descriptor i at 16*i, avail entry i at desc_bytes + 4 + 2*i,
     // the avail index at desc_bytes + 2.
@@ -1018,7 +1129,7 @@ mod tests {
     fn input_layout_descriptors_are_at_16_byte_slots() {
         let driver = DmaCoherent::alloc(1, true).unwrap();
         let buffers_base: u64 = 0x0000_1000;
-        publish_receive_buffers(&driver, layout_desc_bytes(), buffers_base);
+        publish_receive_buffers(&driver, layout_desc_bytes(), buffers_base).unwrap();
         for i in 0..EVENT_COUNT {
             let mut r = driver.reader();
             r.skip(i * DESC_SIZE);
@@ -1037,7 +1148,7 @@ mod tests {
     fn input_layout_avail_entries_and_index() {
         let driver = DmaCoherent::alloc(1, true).unwrap();
         let desc_bytes = layout_desc_bytes();
-        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000);
+        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000).unwrap();
         for i in 0..EVENT_COUNT {
             assert_eq!(
                 read_u16(&driver, desc_bytes + 4 + 2 * i),
@@ -1057,10 +1168,10 @@ mod tests {
     fn input_layout_requeue_updates_entry_and_index() {
         let driver = DmaCoherent::alloc(1, true).unwrap();
         let desc_bytes = layout_desc_bytes();
-        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000);
+        publish_receive_buffers(&driver, desc_bytes, 0x0000_1000).unwrap();
         // Slot and head deliberately differ, so a conflation of the two
         // cannot pass.
-        requeue_buffer(&driver, desc_bytes, 3, 5, 9);
+        requeue_buffer(&driver, desc_bytes, 3, 5, 9).unwrap();
         assert_eq!(read_u16(&driver, desc_bytes + 4 + 2 * 3), 5, "entry");
         assert_eq!(read_u16(&driver, desc_bytes + 2), 9, "index");
     }
