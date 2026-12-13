@@ -50,6 +50,9 @@ jobs:
       - name: Check written sectors in the test disk
         run: ./scripts/check-test-disk.sh
 
+      - name: Keyboard injection handshake
+        run: ./scripts/test-keyboard.sh
+
       - name: Audit test lockfile
         working-directory: kernel
         run: cargo audit --file target/osdk/kernel-test-base/Cargo.lock
