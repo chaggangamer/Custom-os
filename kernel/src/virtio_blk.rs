@@ -258,12 +258,14 @@ impl VirtioBlk {
         let pci = PciAccess::open(bus, device, function)?;
 
         // Enable memory space and bus mastering with a read-modify-write of
-        // the command register only; the status register is never written so
-        // its bits cannot be cleared by accident.
+        // the command register only. The write is masked to the command
+        // half: the upper half of this dword is the status register, and
+        // blindly writing the read-back dword would clear its write-1-to-
+        // clear bits.
         let command = pci.read_word(PCI_COMMAND);
         pci.write_word(
             PCI_COMMAND,
-            command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
+            (command & 0xffff) | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER,
         );
 
         let caps = pci.walk_caps()?;
@@ -396,8 +398,21 @@ impl VirtioBlk {
             .ok_or(BlkError::Protocol("device area missing"))?;
 
         let desc_bytes = DESC_SIZE * queue_size as usize;
-        let driver_base = u64::try_from(driver_area.paddr()).unwrap_or(u64::MAX);
-        let device_base = u64::try_from(device_area.paddr()).unwrap_or(u64::MAX);
+        // The available ring's flags field tells the device not to raise
+        // interrupts on used-buffer updates (spec 2.7.6,
+        // VIRTQ_AVAIL_F_NO_INTERRUPT): this driver polls. The field is
+        // written once here; it persists across requests.
+        const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
+        {
+            let mut w = driver_area.writer();
+            w.skip(desc_bytes);
+            w.write_once::<u16>(&VIRTQ_AVAIL_F_NO_INTERRUPT)
+                .map_err(|_| BlkError::Register)?;
+        }
+        let driver_base = u64::try_from(driver_area.paddr())
+            .map_err(|_| BlkError::Protocol("DMA address does not fit 64 bits"))?;
+        let device_base = u64::try_from(device_area.paddr())
+            .map_err(|_| BlkError::Protocol("DMA address does not fit 64 bits"))?;
         // 64-bit fields are written as low half then high half with 32-bit
         // accesses (spec 4.1.3.1).
         common
@@ -429,6 +444,9 @@ impl VirtioBlk {
             .read_once(OFF_QUEUE_NOTIFY_OFF)
             .map_err(|_| BlkError::Register)?;
         let multiplier = notify_cap.multiplier;
+        // A multiplier of 0 collapses every queue's notify window onto the
+        // same two bytes; harmless for this single-queue driver, which is
+        // why it is tolerated rather than rejected.
         if multiplier != 0 && (!multiplier.is_power_of_two() || multiplier > 4096) {
             return Err(BlkError::Protocol("notify multiplier is invalid"));
         }
@@ -626,7 +644,8 @@ impl VirtioBlk {
         // Chain: header (device reads), data (written by the device for a
         // read, read by it for a write), status (device writes). A flush
         // carries no data area at all (spec 5.2.6.1).
-        let req_base = u64::try_from(req.paddr()).unwrap_or(u64::MAX);
+        let req_base = u64::try_from(req.paddr())
+            .map_err(|_| BlkError::Protocol("DMA address does not fit 64 bits"))?;
         let status_addr = req_base + status_offset(which) as u64;
         if which == REQ_TYPE_FLUSH {
             // Header plus status only; a flush carries no data area.
@@ -780,8 +799,11 @@ impl VirtioBlk {
                 .map_err(|_| BlkError::Register)?;
         }
         fence(Ordering::Release);
+        // The notification carries the new available index (spec 2.7.13.2);
+        // QEMU's modern transport selects the queue by offset and ignores
+        // the value, but writing the index is the portable convention.
         self.notify
-            .write_once::<u16>(self.notify_queue_offset, &0)
+            .write_once::<u16>(self.notify_queue_offset, &next_avail)
             .map_err(|_| BlkError::Register)?;
 
         // Poll the used ring; the device writes used entries after it is

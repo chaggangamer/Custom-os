@@ -23,8 +23,8 @@ use crate::virtio_pci::{
     OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC, OFF_QUEUE_DEVICE,
     OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT, OFF_QUEUE_SIZE,
     PciAccess, QUEUE_SIZE_MAX, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
-    STATUS_FEATURES_OK, TransportError, deadline, find_virtio_device, map_cap,
-    modern_pci_device_id, poll_expired, reset_and_confirm, set_status,
+    STATUS_FEATURES_OK, TransportError, find_virtio_device, map_cap, modern_pci_device_id,
+    poll_expired, reset_and_confirm, set_status,
 };
 use ostd::io::IoMem;
 use ostd::mm::dma::DmaCoherent;
@@ -47,6 +47,9 @@ pub const EV_KEY: u16 = 0x01;
 
 // struct virtio_input_event { le16 type; le16 code; le32 value; } (5.8.6).
 pub const EVENT_SIZE: usize = 8;
+// Available-ring flag telling the device not to raise interrupts on
+// used-buffer updates (spec 2.7.6); this driver polls.
+pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
 // Receive buffers kept on the eventq (5.8.6.1: the driver SHOULD keep the
 // eventq populated). The device MAY drop events when none are available
 // (5.8.6.2), so more buffers only reduce that risk.
@@ -190,14 +193,6 @@ pub fn config_payload(size: u8) -> Result<Option<usize>, InputError> {
     }
 }
 
-/// True when `bit` is set in an EV_BITS reply bitmap.
-#[cfg_attr(not(ktest), allow(dead_code))]
-pub fn bitmap_has_bit(bitmap: &[u8], bit: usize) -> bool {
-    bitmap
-        .get(bit / 8)
-        .is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
-}
-
 /// The device name from a ID_NAME reply. Strings carry no NUL terminator
 /// (spec 5.8.4); bytes beyond `size` are ignored, and non-UTF8 bytes are
 /// replaced rather than trusted.
@@ -277,8 +272,9 @@ fn check_used_index_span(seen: u16, last_used_idx: u16, queue_size: u16) -> Resu
 }
 
 /// Publishes every receive buffer once: descriptor per buffer, available
-/// ring entry per buffer, then the available index. Each field goes through
-/// its own fresh writer, so every offset is absolute.
+/// ring entry per buffer, then the NO_INTERRUPT flag and the available
+/// index. A release fence sits between the entry writes and the index
+/// write (spec 2.7.13.2).
 #[cfg_attr(not(ktest), allow(dead_code))]
 fn publish_receive_buffers(
     driver: &DmaCoherent,
@@ -289,12 +285,21 @@ fn publish_receive_buffers(
         write_event_descriptor(driver, i, buffers_base)?;
         write_avail_entry(driver, desc_bytes, i, i as u16)?;
     }
+    // The device is told not to raise interrupts on used-buffer updates:
+    // this driver polls (spec 2.7.6, VIRTQ_AVAIL_F_NO_INTERRUPT).
+    {
+        let mut w = driver.writer();
+        w.skip(desc_bytes);
+        w.write_once::<u16>(&VIRTQ_AVAIL_F_NO_INTERRUPT)
+            .map_err(|_| InputError::Transport(TransportError::Register))?;
+    }
+    fence(Ordering::Release);
     write_avail_index(driver, desc_bytes, EVENT_COUNT as u16)
 }
 
 /// Re-queues one buffer after its event was consumed: available ring entry,
-/// then the available index (spec 2.7.13.2). Each field goes through its
-/// own fresh writer.
+/// then the available index (spec 2.7.13.2). A release fence sits between
+/// the entry write and the index write.
 #[cfg_attr(not(ktest), allow(dead_code))]
 fn requeue_buffer(
     driver: &DmaCoherent,
@@ -304,11 +309,13 @@ fn requeue_buffer(
     next_idx: u16,
 ) -> Result<(), InputError> {
     write_avail_entry(driver, desc_bytes, avail_slot, head)?;
+    fence(Ordering::Release);
     write_avail_index(driver, desc_bytes, next_idx)
 }
 
 /// A virtio input device over PCI, polling only. Buffers are published on
-/// the eventq and consumed from the used ring; there are no interrupts.
+/// the eventq and consumed from the used ring; the device is told not to
+/// raise interrupts (VIRTQ_AVAIL_F_NO_INTERRUPT), so there are none.
 #[cfg_attr(not(ktest), allow(dead_code))]
 pub struct VirtioInput {
     common: IoMem,
@@ -380,11 +387,16 @@ impl VirtioInput {
         let pci = PciAccess::open(bus, device, function).map_err(InputError::Transport)?;
 
         // Enable memory space and bus mastering with a read-modify-write of
-        // the command register only; the status register is never written.
+        // the command register only. The write is masked to the command
+        // half: the upper half of this dword is the status register, and
+        // blindly writing the read-back dword would clear its write-1-to-
+        // clear bits.
         let command = pci.read_word(crate::virtio_pci::PCI_COMMAND);
         pci.write_word(
             crate::virtio_pci::PCI_COMMAND,
-            command | crate::virtio_pci::PCI_COMMAND_MEMORY | crate::virtio_pci::PCI_COMMAND_MASTER,
+            (command & 0xffff)
+                | crate::virtio_pci::PCI_COMMAND_MEMORY
+                | crate::virtio_pci::PCI_COMMAND_MASTER,
         );
 
         let caps = pci.walk_caps().map_err(InputError::Transport)?;
@@ -405,25 +417,10 @@ impl VirtioInput {
 
         // Reset and wait for the device to acknowledge it (spec 2.4,
         // 4.1.5.3); then ACKNOWLEDGE and DRIVER.
-        common
-            .write_once::<u8>(crate::virtio_pci::OFF_DEVICE_STATUS, &0)
-            .map_err(|_| InputError::Transport(TransportError::Register))?;
-        let mut yields = 0usize;
-        let d = deadline();
-        loop {
-            let status: u8 = common
-                .read_once(crate::virtio_pci::OFF_DEVICE_STATUS)
-                .map_err(|_| InputError::Transport(TransportError::Register))?;
-            if status == 0 {
-                break;
-            }
-            if poll_expired(&d, yields) {
-                return Err(InputError::Transport(TransportError::Timeout(
-                    "device reset",
-                )));
-            }
-            yields += 1;
-            Task::yield_now();
+        if !reset_and_confirm(&common) {
+            return Err(InputError::Transport(TransportError::Timeout(
+                "device reset",
+            )));
         }
         set_status(&common, STATUS_ACKNOWLEDGE | STATUS_DRIVER).map_err(InputError::Transport)?;
 
@@ -486,15 +483,15 @@ impl VirtioInput {
 
         guard.driver_area = Some(
             DmaCoherent::alloc(1, true)
-                .map_err(|_| InputError::Transport(TransportError::Register))?,
+                .map_err(|_| InputError::Protocol("DMA allocation failed"))?,
         );
         guard.device_area = Some(
             DmaCoherent::alloc(1, true)
-                .map_err(|_| InputError::Transport(TransportError::Register))?,
+                .map_err(|_| InputError::Protocol("DMA allocation failed"))?,
         );
         guard.event_buffers = Some(
             DmaCoherent::alloc(1, true)
-                .map_err(|_| InputError::Transport(TransportError::Register))?,
+                .map_err(|_| InputError::Protocol("DMA allocation failed"))?,
         );
         let driver_area = guard
             .driver_area
@@ -510,8 +507,10 @@ impl VirtioInput {
             .ok_or(InputError::Protocol("event buffers missing"))?;
 
         let desc_bytes = DESC_SIZE * queue_size as usize;
-        let driver_base = u64::try_from(driver_area.paddr()).unwrap_or(u64::MAX);
-        let device_base = u64::try_from(device_area.paddr()).unwrap_or(u64::MAX);
+        let driver_base = u64::try_from(driver_area.paddr())
+            .map_err(|_| InputError::Protocol("DMA address does not fit 64 bits"))?;
+        let device_base = u64::try_from(device_area.paddr())
+            .map_err(|_| InputError::Protocol("DMA address does not fit 64 bits"))?;
         // 64-bit fields are written as low half then high half with 32-bit
         // accesses (spec 4.1.3.1).
         for (offset, value) in [
@@ -571,7 +570,8 @@ impl VirtioInput {
 
         // Publish every receive buffer once: each event is its own
         // single-descriptor chain, device-writable (spec 5.8.6.1).
-        let buffers_base = u64::try_from(event_buffers.paddr()).unwrap_or(u64::MAX);
+        let buffers_base = u64::try_from(event_buffers.paddr())
+            .map_err(|_| InputError::Protocol("DMA address does not fit 64 bits"))?;
         publish_receive_buffers(driver_area, desc_bytes, buffers_base)?;
         fence(Ordering::Release);
         notify
@@ -633,8 +633,14 @@ impl VirtioInput {
         name_from_reply(size, &string)
     }
 
-    /// True when the device reports key events in its EV_BITS reply
-    /// (spec 5.8.4). Proven against the attached device by the open test.
+    /// True when the device reports key events in its EV_BITS reply. With
+    /// select=EV_BITS, subsel=EV_KEY, a non-zero size means the event type
+    /// is supported (spec 5.8.4); the union then holds a bitmap of
+    /// supported key *codes*, so the bitmap itself says nothing about
+    /// whether the type exists. The config is static in practice, so no
+    /// config_generation retry is taken here (unlike the block driver's
+    /// 64-bit capacity read). Proven against the attached device by the
+    /// open test.
     #[cfg_attr(not(ktest), allow(dead_code))]
     pub fn keys_supported(&mut self) -> Result<bool, InputError> {
         if self.dead {
@@ -650,17 +656,7 @@ impl VirtioInput {
             .device_config
             .read_once(2)
             .map_err(|_| InputError::Transport(TransportError::Register))?;
-        let mut bitmap = [0u8; CONFIG_UNION_SIZE];
-        if let Some(n) = config_payload(size)? {
-            for (i, slot) in bitmap.iter_mut().enumerate().take(n) {
-                *slot = self
-                    .device_config
-                    .read_once(8 + i)
-                    .map_err(|_| InputError::Transport(TransportError::Register))?;
-            }
-        }
-        // size non-zero means the event type is supported (spec 5.8.4).
-        Ok(size != 0 && bitmap_has_bit(&bitmap, usize::from(CFG_EV_KEY_SUBSEL)))
+        Ok(size != 0)
     }
 
     fn dma_ref(area: &Option<DmaCoherent>) -> Result<&DmaCoherent, InputError> {
@@ -668,8 +664,9 @@ impl VirtioInput {
     }
 
     /// Reads used.idx from the device area without touching anything else.
+    /// The Acquire ordering for the reads that follow is taken by the fence
+    /// in poll(), after this index is compared.
     fn used_index(device: &DmaCoherent) -> Result<u16, InputError> {
-        fence(Ordering::Acquire);
         let mut r = device.reader();
         r.skip(2);
         r.read_once()
@@ -717,9 +714,12 @@ impl VirtioInput {
             }
         };
         fence(Ordering::Release);
+        // The notification carries the new available index (spec 2.7.13.2);
+        // QEMU's modern transport selects the queue by offset and ignores
+        // the value, but writing the index is the portable convention.
         if self
             .notify
-            .write_once::<u16>(self.notify_queue_offset, &0)
+            .write_once::<u16>(self.notify_queue_offset, &avail_idx)
             .is_err()
         {
             self.mark_dead();
@@ -851,8 +851,8 @@ static OPEN_FAILED: Mutex<Option<InputError>> = Mutex::new(None);
 /// Runs `f` with the keyboard, opening it on first use. A missing keyboard
 /// surfaces as an error and is remembered without retrying. The demo calls
 /// this at every boot; the open test and the QMP handshake prove it against
-/// the attached device.
-#[cfg_attr(not(ktest), allow(dead_code))]
+/// the attached device. Not reentrant: `f` must not call `with_keyboard`
+/// again — the mutex is not reentrant and would deadlock.
 pub fn with_keyboard<R>(f: impl FnOnce(&mut VirtioInput) -> R) -> Result<R, InputError> {
     let mut guard = KEYBOARD.lock();
     if guard.is_none() {
@@ -980,15 +980,6 @@ mod tests {
         assert_eq!(config_payload(128).unwrap(), Some(128));
         // Past the 128-byte union: a protocol error.
         assert!(config_payload(129).is_err());
-    }
-
-    #[ktest]
-    fn input_bitmap_bits() {
-        let bitmap = [0b0000_0100u8, 0u8, 0u8];
-        assert!(bitmap_has_bit(&bitmap, 2));
-        assert!(!bitmap_has_bit(&bitmap, 1));
-        // A bit beyond the reply's size is simply not set.
-        assert!(!bitmap_has_bit(&bitmap, 100));
     }
 
     #[ktest]

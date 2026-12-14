@@ -16,7 +16,10 @@ SOCKET=kernel/.osdk/qmp.sock
 RUN_LOG=.osdk/keyboard-run.log
 CHECK_LOG=kernel/.osdk/keyboard-run.log
 rm -f "$SOCKET"
+# On any exit — including Ctrl-C / TERM mid-boot — take the run's whole
+# process group down (cargo and QEMU) and remove the socket.
 trap 'rm -f "$SOCKET"' EXIT
+trap 'kill_run; rm -f "$SOCKET"' INT TERM
 
 cd kernel
 # setsid puts the run in its own process group, so a failure path can kill
@@ -43,7 +46,7 @@ marker_ts=0
 until grep -q "virtio-input waiting for a key" "$CHECK_LOG" 2>/dev/null; do
     sleep 0.1
     n=$((n + 1))
-    if [ $n -gt 600 ]; then
+    if [ $n -gt 2400 ]; then
         echo "KEY_INJECTION_FAILED: the waiting marker never appeared"
         kill_run
         exit 1

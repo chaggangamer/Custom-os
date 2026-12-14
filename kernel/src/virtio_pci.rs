@@ -310,6 +310,13 @@ impl PciAccess {
                     "capability pointer out of range or too many hops",
                 ));
             }
+            // PCI capabilities are dword aligned; an unaligned pointer would
+            // make the config reads below round down onto other registers.
+            if !ptr.is_multiple_of(4) {
+                return Err(TransportError::CapabilityWalk(
+                    "capability pointer is unaligned",
+                ));
+            }
             if seen[..hops].contains(&ptr) {
                 return Err(TransportError::CapabilityWalk("capability list loops"));
             }
@@ -320,6 +327,17 @@ impl PciAccess {
             if base as u8 == PCI_CAP_VENDOR {
                 let cfg_type = (base >> 24) as u8;
                 let cap_len = ((base >> 16) & 0xff) as u8;
+                // The capability's own length is checked before anything is
+                // read past the header, so config-space access stays within
+                // the 256-byte space even for a hostile pointer (offsets
+                // wrap into other functions otherwise).
+                let header_end = usize::from(ptr).checked_add(usize::from(cap_len)).ok_or(
+                    TransportError::CapabilityWalk("capability length overflows"),
+                )?;
+                if header_end > PCI_CONFIG_SPACE_SIZE {
+                    ptr = ((base >> 8) & 0xff) as u8;
+                    continue;
+                }
                 // Offsets within the capability, checked because the pointer
                 // is device-supplied.
                 let offset_word_off = ptr
@@ -377,7 +395,12 @@ impl PciAccess {
     }
 
     /// Decodes the base of one memory BAR, combining the high word for
-    /// 64-bit BARs (spec 4.1.4.1 allows any BAR for a capability).
+    /// 64-bit BARs (spec 4.1.4.1 allows any BAR for a capability). An
+    /// unimplemented or hostile BAR whose *combined* base is 0 is refused:
+    /// no real device maps its registers at physical address 0, and mapping
+    /// there would overlay low guest RAM. The check runs on the combined
+    /// base because a legitimate 64-bit BAR can have a zero low word (its
+    /// address lives entirely in the upper word).
     pub fn bar_base(&self, bar: u8) -> Result<u64, TransportError> {
         if bar >= PCI_BAR_COUNT {
             return Err(TransportError::Bar("bar index out of range"));
@@ -395,23 +418,41 @@ impl PciAccess {
                 return Err(TransportError::Bar("64-bit BAR has no upper word"));
             }
             let high = u64::from(self.read_word(PCI_BAR0 + 4 * upper));
-            Ok(base | (high << 32))
+            let combined = base | (high << 32);
+            if combined == 0 {
+                return Err(TransportError::Bar("BAR decodes to address 0"));
+            }
+            Ok(combined)
         } else {
+            if base == 0 {
+                return Err(TransportError::Bar("BAR decodes to address 0"));
+            }
             Ok(base)
         }
     }
 }
 
+/// The largest capability range these drivers will map. The register sets
+/// in use are at most 0x38 (common config) and 136 bytes (input device
+/// config); anything larger than this from a capability is refused.
+const MAX_MAPPING_LENGTH: u32 = 64 * 1024;
+
 /// Maps one capability's declared range inside its BAR.
 ///
 /// BAR sizes are not probed: probing requires writing to the BAR registers
 /// with decoding disabled, which these drivers do not do. The mapping is
-/// bounded only by the OSTD I/O memory allocator windows and by the checks
-/// in `validate_capability`.
+/// bounded by `MAX_MAPPING_LENGTH`, the checks in `validate_capability`,
+/// the nonzero-BAR rule in `bar_base`, and the OSTD I/O memory allocator
+/// windows.
 pub fn map_cap(pci: &PciAccess, cap: &VirtioCap, min_length: u32) -> Result<IoMem, TransportError> {
     if cap.length < min_length {
         return Err(TransportError::CapabilityWalk(
             "capability length too small",
+        ));
+    }
+    if cap.length > MAX_MAPPING_LENGTH {
+        return Err(TransportError::CapabilityWalk(
+            "capability length is implausibly large",
         ));
     }
     let base = pci.bar_base(cap.bar)?;

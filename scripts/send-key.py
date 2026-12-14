@@ -24,10 +24,14 @@ def send(command, **arguments):
 
 
 def read_response():
-    while True:
+    # The peer is the QEMU this script spawned, but fail closed anyway: cap
+    # the number of skipped non-response lines and their length.
+    for _ in range(64):
         line = stream.readline()
         if not line:
             raise SystemExit("QMP socket closed before a response arrived")
+        if len(line) > 64 * 1024:
+            raise SystemExit("QMP response line is implausibly large")
         message = json.loads(line)
         if "QMP" in message:
             # The server greeting; keep waiting for an actual response.
@@ -36,6 +40,7 @@ def read_response():
             if "error" in message:
                 raise SystemExit(f"QMP error: {message['error']}")
             return message
+    raise SystemExit("QMP kept streaming non-responses")
 
 
 # The server greets first; then the capability negotiation answers; then
