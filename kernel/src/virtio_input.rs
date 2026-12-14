@@ -714,12 +714,14 @@ impl VirtioInput {
             }
         };
         fence(Ordering::Release);
-        // The notification carries the new available index (spec 2.7.13.2);
-        // QEMU's modern transport selects the queue by offset and ignores
-        // the value, but writing the index is the portable convention.
+        // The value written to the notify register is the virtqueue index
+        // (spec 4.1.5.2: in the trivial case queue_notify_data equals the
+        // virtqueue number, and this driver uses queue 0) — not the
+        // available ring index. QEMU's modern transport selects the queue
+        // by offset and ignores the value.
         if self
             .notify
-            .write_once::<u16>(self.notify_queue_offset, &avail_idx)
+            .write_once::<u16>(self.notify_queue_offset, &0)
             .is_err()
         {
             self.mark_dead();
