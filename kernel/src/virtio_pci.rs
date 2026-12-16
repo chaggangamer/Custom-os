@@ -409,6 +409,13 @@ impl PciAccess {
         if low & 0x1 != 0 {
             return Err(TransportError::Bar("i/o space BAR not supported"));
         }
+        // Bits 2:1 are the BAR type: 00 = 32-bit memory, 10 = 64-bit
+        // memory, 01 = obsolete below-1 MiB decoding, 11 = reserved. The
+        // last two are not memory mappings this driver can use.
+        let bar_type = (low >> 1) & 0x3;
+        if bar_type == 0x1 || bar_type == 0x3 {
+            return Err(TransportError::Bar("BAR type is unsupported or reserved"));
+        }
         let base = u64::from(low & 0xffff_fff0);
         if (low >> 1) & 0x3 == 0x2 {
             let upper = bar
