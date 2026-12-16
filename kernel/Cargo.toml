@@ -25,7 +25,7 @@ version = "0.19.0"
 version = "=0.2.10"
 default-features = false
 
-# OSDK's build workspace has no lockfile, so cargo osdk build and test pick
+# OSDK's build workspace has no tracked lockfile, so cargo osdk build and test pick
 # the newest compatible version of every transitive dependency while cargo
 # audit and cargo deny read kernel/Cargo.lock. This exact pin keeps the
 # zerocopy version that gets built identical to the audited one.
@@ -34,4 +34,4 @@ version = "=0.8.65"
 default-features = false
 
 [workspace]
-exclude = ["target/osdk/base", "target/osdk/test-base"]
+exclude = ["target/osdk/kernel-run-base", "target/osdk/kernel-test-base"]

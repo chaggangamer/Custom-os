@@ -15,7 +15,7 @@ sudo apt install -y build-essential grub-efi-amd64 grub-pc-bin grub2-common \
 ```
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-cargo install cargo-binutils cargo-osdk
+cargo install cargo-binutils cargo-osdk@0.19.0
 ```
 
 ## 3. Toolchains
@@ -39,7 +39,7 @@ Work that does not need the kernel toolchain can still use stable explicitly, fo
 ## Dependency versions
 
 `cargo osdk build` and `cargo osdk test` build a generated workspace under
-`kernel/target/osdk/` that carries no lockfile, so they resolve the newest
+`kernel/target/osdk/` that carries no tracked lockfile, so they resolve the newest
 compatible version of every transitive dependency at build time. `cargo osdk
 clippy`, `cargo audit`, and `cargo deny` read `kernel/Cargo.lock`. The two
 graphs can therefore drift when an upstream crate publishes a new compatible
@@ -63,7 +63,7 @@ mkdir -p kernel/.osdk
 cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 ```
 
-`kernel/.osdk/` is gitignored: each contributor creates their own copy.
+`kernel/.osdk/` is gitignored: each contributor creates their own copy. The disposable test disk script (section 5) also creates `kernel/.osdk`, so the copy step above only needs `mkdir -p` on the very first run.
 
 ## 5. Build and run
 
@@ -97,7 +97,7 @@ virtio-blk disk ready, 32768 sectors
 
 The kernel exits QEMU cleanly by itself after printing.
 
-After `cargo osdk test`, `cargo osdk run` boots the leftover test kernel instead of this demo; run the demo before the tests, or delete `kernel/target` and build again in between.
+`cargo osdk run` always rebuilds and boots this demo, even right after `cargo osdk test`; no cleanup is needed between the two.
 
 KVM is not required. If `/dev/kvm` is available on your machine, this runs faster:
 
@@ -115,17 +115,18 @@ checker binary. None of it is tracked. To remove all of it:
 ./scripts/clean.sh
 ```
 
-Everything removed comes back through the setup steps above and
-`scripts/create-test-disk.sh`. The tracked files are small (about 200 KB in
+The script removes only build output and generated scratch files — never
+source, docs or tracked configuration. Everything removed comes back through
+the setup steps above and `scripts/create-test-disk.sh`. The tracked files are small (about 200 KB in
 total), so a fresh clone is quick; only the build output is heavy.
 
 ## 7. Docker fallback
 
-If WSL2 is not an option, the upstream Asterinas development image carries a matching toolchain and OVMF:
+If WSL2 is not an option, the upstream Asterinas development image is expected to carry a matching toolchain and OVMF; this fallback has not been verified in this repository:
 
 ```
 docker run -it -v "$PWD":/work -w /work asterinas/dev:0.19.0-20261012 \
     bash -c "cd kernel && cargo osdk run"
 ```
 
-The image's nightly pin matches the 0.19.0 OSTD release this project builds against.
+Verify the image's nightly pin against the 0.19.0 OSTD release this project builds against before relying on it.

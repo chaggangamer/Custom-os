@@ -10,4 +10,4 @@ Milestones in order. A milestone moves to "done" only when it runs in QEMU on th
 6. **Graphics** — planned: a framebuffer text console; a full desktop is a stretch goal and may not be realistic soon.
 7. **Real hardware** — planned: boot on a real machine, an installer, an ISO release, and complete documentation.
 
-Kernel work uses the pinned nightly toolchain in `kernel/rust-toolchain.toml`; everything else uses the latest stable Rust. See docs/BUILD.md to build, docs/ARCHITECTURE.md for how the pieces fit.
+Kernel work uses the pinned nightly toolchain in `kernel/rust-toolchain.toml`; CI runs every step — including the host-side checker — on that same pinned nightly. See docs/BUILD.md to build, docs/ARCHITECTURE.md for how the pieces fit.

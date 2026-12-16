@@ -11,7 +11,7 @@ This repository exists so you can take it, rename it, and keep building. That is
 5. Optional: the Cargo package name `kernel` in `kernel/Cargo.toml`. Nothing depends on the name; renaming it also renames OSDK's build artifacts.
 6. Optional: the repository name, and the workflow name in `.github/workflows/ci.yml`.
 
-Everything else deliberately refers to "this project" so a fork stays small. After your edits, only this guide and the git history should still contain the old name:
+Everything else deliberately refers to "this project" so a fork stays small. After your edits, only this guide, the logo asset, the rename-check script itself, and the git history should still contain the old name:
 
 ```
 grep -ri "custom os" . --exclude-dir=.git --exclude-dir=target

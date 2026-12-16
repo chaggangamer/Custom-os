@@ -6,7 +6,7 @@ The latest state of the default branch is supported. There are no release branch
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's "Report a vulnerability" feature on this repository (Security tab) once the project is hosted there; that keeps the report private until a fix is ready.
+Please do not open a public issue for a security problem. Use GitHub's "Report a vulnerability" feature on this repository (Security tab); that keeps the report private until a fix is ready.
 
 Include: what you ran, how to reproduce it, the affected code path, and, if it involves the kernel running in QEMU or on hardware, the QEMU command and serial output up to the failure.
 

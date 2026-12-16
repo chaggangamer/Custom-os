@@ -21,7 +21,7 @@ OSTD is the OS-development framework from the Asterinas project. It handles boot
 ## Boot path
 
 1. OSDK assembles a GRUB rescue ISO from the built kernel.
-2. QEMU boots it (SeaBIOS by default; UEFI images are supported by OSDK).
+2. QEMU boots it through OVMF (UEFI), as configured in `kernel/OSDK.toml`.
 3. GRUB loads the kernel through the multiboot2 protocol.
 4. OSTD initializes memory, the console and interrupts, then calls the kernel entry point.
 5. `kernel_main` runs; it checks the heap, then hands off to a demo task that spawns worker tasks and counts timer interrupts before powering off.
@@ -38,7 +38,7 @@ Writing a kernel from zero means rewriting boot, memory management and driver pl
 
 | Path | Purpose |
 |---|---|
-| `kernel/` | the kernel crate (currently the only code) |
+| `kernel/` | the kernel crate (currently the only kernel code) |
 | `drivers/`, `userland/`, `boot/`, `tests/`, `xtask/` | arrive with later milestones |
 | `docs/` | documentation for users and contributors |
 

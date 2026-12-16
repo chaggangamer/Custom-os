@@ -16,17 +16,7 @@ Not started yet: network, filesystem, shell.
 
 ## Quick start
 
-The one-time setup (Ubuntu 24.04 or WSL2, the pinned Rust nightly, OVMF) is in [docs/BUILD.md](docs/BUILD.md). Then, from the repository root:
-
-```
-./scripts/create-test-disk.sh
-cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
-cd kernel
-cargo osdk run
-cargo osdk test
-```
-
-The disk script also creates `kernel/.osdk`, which the second line needs.
+The one-time setup, the build commands and the run/test commands are all in [docs/BUILD.md](docs/BUILD.md): create the disposable test disk, copy the OVMF NVRAM file (the disk script creates `kernel/.osdk`, which that copy needs), then `cargo osdk run` and `cargo osdk test` from `kernel/`.
 
 ## Repository layout
 
@@ -49,7 +39,7 @@ Copy the repository and rename it. [docs/FORKING.md](docs/FORKING.md) lists ever
 
 ## Checks
 
-Every push runs the kernel build, the QEMU test suite, the host-side disk check, formatting, clippy, cargo audit (known RustSec advisories, against the project and against the lockfiles the kernel builds generate) and cargo deny (licences, bans, sources) in GitHub Actions. The kernel crate itself denies `unsafe_code`.
+Every push runs the kernel build, the QEMU test suite, the host-side disk check, the keyboard injection handshake, formatting, clippy, cargo audit (known RustSec advisories, against the project and against the lockfiles the kernel builds generate) and cargo deny (licences, bans, sources) in GitHub Actions. The kernel crate itself denies `unsafe_code`.
 
 ## Roadmap and contributing
 

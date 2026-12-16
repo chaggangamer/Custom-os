@@ -1,5 +1,5 @@
 # Licences present in our dependency tree.
-# MPL-2.0 covers the OSTD framework; the rest arrive transitively.
+# MPL-2.0 covers the OSTD framework; the rest of the tree is covered by the licences below.
 [licenses]
 allow = [
     "MIT",
