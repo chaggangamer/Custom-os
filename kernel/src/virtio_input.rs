@@ -693,8 +693,20 @@ impl VirtioInput {
         if self.dead {
             return Err(InputError::Protocol("driver is dead"));
         }
-        let device = Self::dma_ref(&self.device_area)?;
-        let seen = Self::used_index(device)?;
+        let device = match Self::dma_ref(&self.device_area) {
+            Ok(device) => device,
+            Err(e) => {
+                self.mark_dead();
+                return Err(e);
+            }
+        };
+        let seen = match Self::used_index(device) {
+            Ok(seen) => seen,
+            Err(e) => {
+                self.mark_dead();
+                return Err(e);
+            }
+        };
         if seen == self.last_used_idx {
             return Ok(None);
         }
@@ -703,8 +715,20 @@ impl VirtioInput {
             return Err(e);
         }
         fence(Ordering::Acquire);
-        let driver = Self::dma_ref(&self.driver_area)?;
-        let buffers = Self::dma_ref(&self.event_buffers)?;
+        let driver = match Self::dma_ref(&self.driver_area) {
+            Ok(driver) => driver,
+            Err(e) => {
+                self.mark_dead();
+                return Err(e);
+            }
+        };
+        let buffers = match Self::dma_ref(&self.event_buffers) {
+            Ok(buffers) => buffers,
+            Err(e) => {
+                self.mark_dead();
+                return Err(e);
+            }
+        };
         let consumed = Self::consume_one(
             driver,
             device,
