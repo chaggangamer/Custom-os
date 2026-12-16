@@ -21,6 +21,14 @@ rm -f "$SOCKET"
 trap 'rm -f "$SOCKET"' EXIT
 trap 'kill_run; rm -f "$SOCKET"' INT TERM
 
+# The run and test builds share kernel/target, so after a `cargo osdk test`
+# the shared kernel image can be the ktest kernel while the run build still
+# considers it fresh — its fingerprint stays valid because the output file
+# is merely newer (observed: the handshake booted the ktest kernel and the
+# waiting marker never appeared). Touching the kernel source forces a real
+# demo relink for this run, whatever the artifact state is.
+touch kernel/src/lib.rs
+
 cd kernel
 # setsid puts the run in its own process group, so a failure path can kill
 # cargo and QEMU together. The QMP socket is created for this run only;

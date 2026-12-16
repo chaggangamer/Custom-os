@@ -97,7 +97,7 @@ virtio-blk disk ready, 32768 sectors
 
 The kernel exits QEMU cleanly by itself after printing.
 
-`cargo osdk run` always rebuilds and boots this demo, even right after `cargo osdk test`; no cleanup is needed between the two.
+After `cargo osdk test`, `cargo osdk run` may boot the leftover test kernel instead of this demo — both behaviors have been observed, because the run and test builds share `kernel/target` and the run build can consider the shared image fresh. The keyboard handshake script touches the kernel source before its run to force a real demo relink for exactly this reason; for interactive use, run the demo before the tests, or delete `kernel/target` in between.
 
 KVM is not required. If `/dev/kvm` is available on your machine, this runs faster:
 
