@@ -878,7 +878,9 @@ static OPEN_FAILED: Mutex<Option<BlkError>> = Mutex::new(None);
 /// Runs `f` with the block device, opening it on first use. A missing or
 /// broken disk surfaces as an error; the caller decides whether to stop. A
 /// failed open is remembered and reported again without retrying, because
-/// the consumed MMIO ranges cannot be reclaimed.
+/// the consumed MMIO ranges cannot be reclaimed. Not reentrant: `f` must
+/// not call `with_disk` again — the mutex is not reentrant and would
+/// deadlock.
 pub fn with_disk<R>(f: impl FnOnce(&mut VirtioBlk) -> R) -> Result<R, BlkError> {
     let mut guard = DISK.lock();
     if guard.is_none() {
