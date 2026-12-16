@@ -1,0 +1,8 @@
+# The owner builds on a RAM-constrained machine (7.6 GiB in WSL). Measured
+# this session: a cold `cargo osdk build` peaks at 2079.5 MiB with the
+# default parallelism and 1082.6 MiB with one build job (-48%), at the cost
+# of about 31 extra seconds on a cold build; the produced kernel is
+# byte-identical and all 39 QEMU tests pass either way. One build job also
+# leaves headroom for QEMU running alongside a build.
+[build]
+jobs = 1
