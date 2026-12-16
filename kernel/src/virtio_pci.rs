@@ -435,7 +435,7 @@ impl PciAccess {
 /// The largest capability range these drivers will map. The register sets
 /// in use are at most 0x38 (common config) and 136 bytes (input device
 /// config); anything larger than this from a capability is refused.
-const MAX_MAPPING_LENGTH: u32 = 64 * 1024;
+pub(crate) const MAX_MAPPING_LENGTH: u32 = 64 * 1024;
 
 /// Maps one capability's declared range inside its BAR.
 ///

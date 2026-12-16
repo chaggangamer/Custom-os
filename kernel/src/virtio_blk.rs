@@ -14,13 +14,13 @@ use core::sync::atomic::{Ordering, fence};
 
 use crate::virtio_pci::{
     CONFIG_GENERATION_RETRIES, DESC_FLAG_NEXT, DESC_FLAG_WRITE, DESC_SIZE, FEATURE_VERSION_1,
-    OFF_CONFIG_GENERATION, OFF_DEVICE_FEATURE, OFF_DEVICE_FEATURE_SELECT, OFF_DEVICE_STATUS,
-    OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC, OFF_QUEUE_DEVICE,
-    OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT, OFF_QUEUE_SIZE,
-    PCI_COMMAND, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciAccess, PciError, QUEUE_SIZE_MAX,
-    STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK, TransportError,
-    deadline, find_virtio_device, map_cap, modern_pci_device_id, poll_expired, reset_and_confirm,
-    set_status,
+    MAX_MAPPING_LENGTH, OFF_CONFIG_GENERATION, OFF_DEVICE_FEATURE, OFF_DEVICE_FEATURE_SELECT,
+    OFF_DEVICE_STATUS, OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC,
+    OFF_QUEUE_DEVICE, OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT,
+    OFF_QUEUE_SIZE, PCI_COMMAND, PCI_COMMAND_MASTER, PCI_COMMAND_MEMORY, PciAccess, PciError,
+    QUEUE_SIZE_MAX, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
+    TransportError, deadline, find_virtio_device, map_cap, modern_pci_device_id, poll_expired,
+    reset_and_confirm, set_status,
 };
 use ostd::io::IoMem;
 use ostd::mm::dma::DmaCoherent;
@@ -456,6 +456,14 @@ impl VirtioBlk {
         if u64::from(notify_cap.length) < needed {
             return Err(BlkError::CapabilityWalk(
                 "notify capability is too short for this queue",
+            ));
+        }
+        // The window is a device-supplied mapping like any other, so it
+        // obeys the same cap as map_cap: refuse to map more than
+        // MAX_MAPPING_LENGTH even when the capability declares it.
+        if needed > u64::from(MAX_MAPPING_LENGTH) {
+            return Err(BlkError::CapabilityWalk(
+                "notify window is implausibly large",
             ));
         }
         let notify_base = pci.bar_base(notify_cap.bar)?;

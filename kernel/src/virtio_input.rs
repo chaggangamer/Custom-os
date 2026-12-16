@@ -19,10 +19,10 @@ use alloc::string::String;
 use core::sync::atomic::{Ordering, fence};
 
 use crate::virtio_pci::{
-    DESC_FLAG_WRITE, DESC_SIZE, FEATURE_VERSION_1, OFF_DEVICE_FEATURE, OFF_DEVICE_FEATURE_SELECT,
-    OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC, OFF_QUEUE_DEVICE,
-    OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT, OFF_QUEUE_SIZE,
-    PciAccess, QUEUE_SIZE_MAX, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    DESC_FLAG_WRITE, DESC_SIZE, FEATURE_VERSION_1, MAX_MAPPING_LENGTH, OFF_DEVICE_FEATURE,
+    OFF_DEVICE_FEATURE_SELECT, OFF_DRIVER_FEATURE, OFF_DRIVER_FEATURE_SELECT, OFF_QUEUE_DESC,
+    OFF_QUEUE_DEVICE, OFF_QUEUE_DRIVER, OFF_QUEUE_ENABLE, OFF_QUEUE_NOTIFY_OFF, OFF_QUEUE_SELECT,
+    OFF_QUEUE_SIZE, PciAccess, QUEUE_SIZE_MAX, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
     STATUS_FEATURES_OK, TransportError, find_virtio_device, map_cap, modern_pci_device_id,
     poll_expired, reset_and_confirm, set_status,
 };
@@ -539,6 +539,14 @@ impl VirtioInput {
         if u64::from(notify_cap.length) < needed {
             return Err(InputError::Transport(TransportError::CapabilityWalk(
                 "notify capability is too short for this queue",
+            )));
+        }
+        // The window is a device-supplied mapping like any other, so it
+        // obeys the same cap as map_cap: refuse to map more than
+        // MAX_MAPPING_LENGTH even when the capability declares it.
+        if needed > u64::from(MAX_MAPPING_LENGTH) {
+            return Err(InputError::Transport(TransportError::CapabilityWalk(
+                "notify window is implausibly large",
             )));
         }
         let notify_base = pci
