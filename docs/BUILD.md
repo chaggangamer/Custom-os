@@ -15,7 +15,7 @@ sudo apt install -y build-essential grub-efi-amd64 grub-pc-bin grub2-common \
 ```
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-cargo install cargo-binutils cargo-osdk@0.19.0
+cargo install cargo-osdk@0.19.0
 ```
 
 ## 3. Toolchains
@@ -25,7 +25,7 @@ The kernel builds on a pinned nightly release because the OSTD framework depends
 ```
 rustup toolchain install nightly-2026-07-21 \
     --profile minimal \
-    --component rust-src,rustc-dev,llvm-tools-preview,rustfmt,clippy
+    --component rust-src,rustfmt,clippy
 ```
 
 OSDK starts its builds from the workspace root with a clean environment, so the rustup default toolchain must be the nightly the kernel pins:
