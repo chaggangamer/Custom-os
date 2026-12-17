@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y grub-efi-amd64 grub-pc-bin grub2-common \
-            libpixman-1-dev mtools qemu-system-x86 ovmf xorriso
+            mtools qemu-system-x86 ovmf xorriso
 
       - name: Install Rust and OSDK
         run: |

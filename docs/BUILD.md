@@ -7,7 +7,7 @@ This project is developed on Linux. On Windows, use WSL2 with Ubuntu 24.04 and b
 ```
 sudo apt update
 sudo apt install -y build-essential grub-efi-amd64 grub-pc-bin grub2-common \
-    libpixman-1-dev mtools qemu-system-x86 ovmf xorriso
+    mtools qemu-system-x86 ovmf xorriso
 ```
 
 ## 2. Install Rust and the OSDK tooling
