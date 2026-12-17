@@ -9,3 +9,12 @@
 
 # Working notes stay local; the public repo carries only human docs
 /docs/ai/
+
+# Credentials never get committed, even by accident
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
