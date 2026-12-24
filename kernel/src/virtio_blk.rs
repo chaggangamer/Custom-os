@@ -382,11 +382,7 @@ impl VirtioBlk {
         let max_size: u16 = common
             .read_once(OFF_QUEUE_SIZE)
             .map_err(|_| BlkError::Register)?;
-        if max_size == 0
-            || !max_size.is_power_of_two()
-            || max_size < MIN_QUEUE_SIZE
-            || max_size > QUEUE_SIZE_MAX
-        {
+        if !max_size.is_power_of_two() || !(MIN_QUEUE_SIZE..=QUEUE_SIZE_MAX).contains(&max_size) {
             return Err(BlkError::Protocol("queue 0 size is unusable"));
         }
         let queue_size = max_size.min(QUEUE_SIZE_CAP);
