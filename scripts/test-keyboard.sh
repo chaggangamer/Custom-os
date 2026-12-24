@@ -13,6 +13,9 @@ cd kernel
 cd ..
 ./scripts/create-test-disk.sh > /dev/null
 SOCKET=kernel/.osdk/qmp.sock
+# RUN_LOG is kernel-relative because the run starts after `cd kernel`;
+# CHECK_LOG is repository-relative because the greps run from the root.
+# Both spellings name the same file.
 RUN_LOG=.osdk/keyboard-run.log
 CHECK_LOG=kernel/.osdk/keyboard-run.log
 rm -f "$SOCKET"
@@ -64,6 +67,18 @@ marker_ts=$(date +%s%N)
 
 if ! inject; then
     echo "KEY_INJECTION_FAILED: the QMP injection failed"
+    # The refused-connect failure mode observed on 2026-12-24 (marker seen,
+    # healthy kernel run, ECONNREFUSED at connect) cannot be told apart from
+    # a dead QEMU without evidence: whether the socket file still exists,
+    # whether the run process is alive, and how long after the marker the
+    # connect was attempted. Print all three before killing the run.
+    ls -l "$SOCKET" 2>/dev/null || echo "QMP socket file missing"
+    if kill -0 "$run_pid" 2>/dev/null; then
+        echo "run process alive at failure"
+    else
+        echo "run process gone at failure"
+    fi
+    echo "connect attempted $(( ($(date +%s%N) - marker_ts) / 1000000 )) ms after the marker"
     kill_run
     exit 1
 fi
