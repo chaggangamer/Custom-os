@@ -18,7 +18,7 @@ sed -i "s/CUSTOM OS/MY OS/g" README.md LICENSE docs/LICENSES.md
 sed -i "s/Hello world from guest kernel!/Hello world from MY OS!/" kernel/src/lib.rs
 sed -i "s/^name = \"kernel\"/name = \"my-os\"/" kernel/Cargo.toml
 
-echo "== leftover occurrences of the old name (docs/FORKING.md is expected)"
+echo "== leftover occurrences of the old name (docs/FORKING.md, assets/logo.svg and this script are expected)"
 grep -rni "custom os" . --exclude-dir=.git --exclude-dir=target | cut -c1-100
 
 cd kernel
