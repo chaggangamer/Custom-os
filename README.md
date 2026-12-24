@@ -9,7 +9,7 @@ A small operating system written in Rust on the [OSTD](https://github.com/asteri
 - Boots through GRUB and UEFI and exits cleanly.
 - Allocates physical frames and heap, runs worker tasks under the scheduler, and counts timer interrupts.
 - A virtio block driver over PCI: the kernel reports the disk size at boot, and the test suite reads and writes single 512-byte sectors and asks the device to flush, all on a disposable disk image.
-- A virtio input (keyboard) driver over PCI, running against the attached `virtio-keyboard-pci`: discovery, the configuration reads (device name, key support), the event-queue setup and key delivery are all exercised in QEMU — `scripts/test-keyboard.sh` injects the letter `a` through a QMP socket and the kernel prints the key name it received. The boot demo waits one bounded second for a key and continues either way.
+- A virtio input (keyboard) driver over PCI, running against the attached `virtio-keyboard-pci`: discovery, the configuration reads (device name, key support), the event-queue setup and key delivery are all exercised in QEMU — `scripts/test-keyboard.sh` injects the letter `a` through a QMP socket and the kernel prints the key name it received. The boot demo waits one bounded second for a key and continues either way. The device is attached in `kernel/OSDK.toml`.
 - A kernel test suite that runs in QEMU under `cargo osdk test`.
 
 Not started yet: network, filesystem, shell.
