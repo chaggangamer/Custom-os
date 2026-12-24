@@ -63,9 +63,9 @@ mkdir -p kernel/.osdk
 cp /usr/share/OVMF/OVMF_VARS_4M.fd kernel/.osdk/OVMF_VARS.fd
 ```
 
-`kernel/.osdk/` is gitignored: each contributor creates their own copy. The disposable test disk script (section 5) also creates `kernel/.osdk`, so the copy step above only needs `mkdir -p` on the very first run.
+`kernel/.osdk/` is gitignored: each contributor creates their own copy. The disposable test disk script (section 5) also creates `kernel/.osdk`, so the directory may already exist on your checkout; the copy itself stays a one-time step per checkout.
 
-## 5. Build and run
+## 5. Build, run and test
 
 Running and testing the kernel uses a disposable test disk; run the script
 from the repository root before each test session to get a freshly zeroed
@@ -75,12 +75,7 @@ so it must stay a disposable file:
 
     ./scripts/create-test-disk.sh
 
-After the tests, this checks that every sector the tests write holds the
-pattern they leave there, that sectors 0 and 1 are untouched, and that every
-other sector is still zero. It builds a small host-side checker with rustc
-first, and it fails on a disk the tests have not written to:
-
-    ./scripts/check-test-disk.sh
+Boot the demo from `kernel/`:
 
 ```
 cd kernel
@@ -96,6 +91,25 @@ virtio-blk disk ready, 32768 sectors
 ```
 
 The kernel exits QEMU cleanly by itself after printing.
+
+The kernel test suite runs in QEMU the same way, still from `kernel/`:
+
+```
+cargo osdk test
+```
+
+A green run ends with `test result: ok. 39 passed; 0 failed; 0 filtered out.`
+
+The test suite writes into a few sectors of the disposable disk. Back in the
+repository root, this checks that every sector the tests write holds the
+pattern they leave there, that sectors 0 and 1 are untouched, and that every
+other sector is still zero. It builds a small host-side checker with rustc
+first, and it fails on a disk the tests have not written to:
+
+```
+cd ..
+./scripts/check-test-disk.sh
+```
 
 After `cargo osdk test`, `cargo osdk run` may boot the leftover test kernel instead of this demo — both behaviors have been observed, because the run and test builds share `kernel/target` and the run build can consider the shared image fresh. The keyboard handshake script touches the kernel source before its run to force a real demo relink for exactly this reason; for interactive use, run the demo before the tests, or delete `kernel/target` in between.
 
