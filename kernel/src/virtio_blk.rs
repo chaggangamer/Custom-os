@@ -46,6 +46,13 @@ const HEADER_SIZE: usize = 16;
 const SECTOR_SIZE: usize = 512;
 // We use a small ring so the wrap test can exercise index wraparound quickly.
 const QUEUE_SIZE_CAP: u16 = 16;
+// The longest request chain is header + data + status (three descriptors),
+// built at fixed indices 0..=2 in run_request(). A queue whose descriptor
+// table holds fewer entries would take those writes in the available ring
+// that follows the table in the same DMA area, corrupting both. The queue
+// size is a power of two (checked below), so the smallest acceptable device
+// presentation is 4.
+const MIN_QUEUE_SIZE: u16 = 4;
 
 #[cfg_attr(not(ktest), allow(dead_code))]
 // VIRTIO_BLK_T_IN (spec 5.2.6.1): read from the disk.
@@ -375,7 +382,11 @@ impl VirtioBlk {
         let max_size: u16 = common
             .read_once(OFF_QUEUE_SIZE)
             .map_err(|_| BlkError::Register)?;
-        if max_size == 0 || !max_size.is_power_of_two() || max_size > QUEUE_SIZE_MAX {
+        if max_size == 0
+            || !max_size.is_power_of_two()
+            || max_size < MIN_QUEUE_SIZE
+            || max_size > QUEUE_SIZE_MAX
+        {
             return Err(BlkError::Protocol("queue 0 size is unusable"));
         }
         let queue_size = max_size.min(QUEUE_SIZE_CAP);
