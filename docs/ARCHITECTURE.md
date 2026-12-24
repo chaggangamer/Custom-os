@@ -24,11 +24,11 @@ OSTD is the OS-development framework from the Asterinas project. It handles boot
 2. QEMU boots it through OVMF (UEFI), as configured in `kernel/OSDK.toml`.
 3. GRUB loads the kernel through the multiboot2 protocol.
 4. OSTD initializes memory, the console and interrupts, then calls the kernel entry point.
-5. `kernel_main` runs; it checks the heap, then hands off to a demo task that spawns worker tasks and counts timer interrupts before powering off.
+5. `kernel_main` runs; it checks the heap, then hands off to a demo task that spawns worker tasks, counts timer interrupts, probes the virtio block and keyboard devices (the one-second key wait is the handshake point for `scripts/test-keyboard.sh`), and powers off.
 
 ## Why Rust
 
-A kernel cannot afford a garbage collector, and C's lack of memory safety is the dominant source of kernel vulnerabilities. Rust offers both: systems-level control with no runtime, and compile-time memory safety. The kernel crate itself contains no `unsafe` (`#![deny(unsafe_code)]`), so there is none of it to review inside this repository; what the dependencies do is a separate matter.
+A kernel cannot afford a garbage collector, and memory-safety bugs are widely reported as the dominant class of kernel vulnerabilities. Rust offers both: systems-level control with no runtime, and compile-time memory safety. The kernel crate itself contains no `unsafe` (`#![deny(unsafe_code)]`), so there is none of it to review inside this repository; what the dependencies do is a separate matter.
 
 ## Why OSTD instead of a from-scratch kernel
 
@@ -39,6 +39,7 @@ Writing a kernel from zero means rewriting boot, memory management and driver pl
 | Path | Purpose |
 |---|---|
 | `kernel/` | the kernel crate (currently the only kernel code) |
+| `scripts/` | disk setup, host-side disk check, keyboard handshake, fork-rename check, clean |
 | `drivers/`, `userland/`, `boot/`, `tests/`, `xtask/` | arrive with later milestones |
 | `docs/` | documentation for users and contributors |
 
